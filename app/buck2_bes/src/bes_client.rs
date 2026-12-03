@@ -123,6 +123,10 @@ pub struct BesConfig {
     pub upload_successful_action_events: bool,
     pub bazel_artifact_upload_backend: Option<String>,
     pub re_client_cas_address: Option<String>,
+    /// The TLS files an upload to the RE CAS (`re_client_cas_address`) uses, as the RE client
+    /// does: `[buck2_re_client] tls_ca_certs` and `tls_client_cert` when it reaches that CAS
+    /// over TLS. An upload elsewhere uses `bes_tls`.
+    pub re_client_tls: BesTls,
     pub bazel_artifact_upload_instance_name: Option<String>,
     pub re_client_instance_name: Option<String>,
     pub bazel_artifact_uri_authority: Option<String>,
@@ -204,6 +208,7 @@ impl Default for BesConfig {
             upload_successful_action_events: true,
             bazel_artifact_upload_backend: None,
             re_client_cas_address: None,
+            re_client_tls: BesTls::default(),
             bazel_artifact_upload_instance_name: None,
             re_client_instance_name: None,
             bazel_artifact_uri_authority: None,
@@ -459,17 +464,24 @@ impl BazelArtifactUploadConfig {
         if config.event_format != BesEventFormat::Bazel || !config.bazel_artifact_upload {
             return Ok(None);
         }
-        let endpoint = config
+        let backend = config
             .bazel_artifact_upload_backend
             .as_deref()
             .map(|backend| bes_backend(Some(backend)))
-            .transpose()?
-            .or_else(|| {
-                config
-                    .re_client_cas_address
-                    .as_deref()
-                    .and_then(re_client_cas_endpoint)
-            })
+            .transpose()?;
+        let cas = match backend {
+            Some(_) => None,
+            None => config
+                .re_client_cas_address
+                .as_deref()
+                .and_then(re_client_cas_endpoint),
+        };
+        let tls = match cas {
+            Some(_) => config.re_client_tls.clone(),
+            None => connection.tls.clone(),
+        };
+        let endpoint = backend
+            .or(cas)
             .unwrap_or_else(|| connection.endpoint.clone());
         let uri_authority = config
             .bazel_artifact_uri_authority
@@ -485,7 +497,7 @@ impl BazelArtifactUploadConfig {
         Ok(Some(Self {
             endpoint,
             headers: connection.headers.clone(),
-            tls: connection.tls.clone(),
+            tls,
             instance_name: config
                 .bazel_artifact_upload_instance_name
                 .clone()

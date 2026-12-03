@@ -210,6 +210,43 @@ fn bazel_artifact_upload_defaults_to_re_client_cas() {
 }
 
 #[test]
+fn an_upload_to_the_re_cas_trusts_what_the_re_client_trusts() {
+    let bes_tls = BesTls {
+        ca_certs: Some("bes-ca.pem".to_owned()),
+        client_cert: None,
+    };
+    let re_tls = BesTls {
+        ca_certs: Some("re-ca.pem".to_owned()),
+        client_cert: Some("re-client.pem".to_owned()),
+    };
+    let config = BesConfig {
+        event_format: BesEventFormat::Bazel,
+        re_client_cas_address: Some("grpcs://re.example:443".to_owned()),
+        re_client_tls: re_tls.clone(),
+        ..Default::default()
+    };
+    let connection = ConnectionConfig {
+        endpoint: "https://bes.example.com".to_owned(),
+        headers: Vec::new(),
+        tls: bes_tls.clone(),
+    };
+    let upload = BazelArtifactUploadConfig::from_bes(&config, &connection)
+        .unwrap()
+        .unwrap();
+    assert_eq!(upload.tls, re_tls);
+
+    // An upload to a backend of its own trusts what the BES connection trusts.
+    let config = BesConfig {
+        bazel_artifact_upload_backend: Some("grpcs://cas.example:443".to_owned()),
+        ..config
+    };
+    let upload = BazelArtifactUploadConfig::from_bes(&config, &connection)
+        .unwrap()
+        .unwrap();
+    assert_eq!(upload.tls, bes_tls);
+}
+
+#[test]
 fn bytestream_uri_includes_instance_prefix() {
     assert_eq!(
         bytestream_uri("localhost:1985", "", "abc", 3),

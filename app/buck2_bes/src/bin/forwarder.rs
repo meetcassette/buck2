@@ -42,6 +42,10 @@
 //! - `BUCK2_BES_FORWARDER_TEE`: when set, the helper also saves its input there as
 //!   `<trace id>.pb.zst`, a log `buck2 log` commands read.
 //!
+//! A Bazel-format stream's files, such as the command profile and test logs, are written to the remote execution CAS that `[buck2_re_client] cas_address` (or `address`) names, over TLS with its `tls_ca_certs` and `tls_client_cert`, as the remote execution client reaches it; or to `[bes] bazel_artifact_upload_backend` when that is set.
+//! They carry the stream's headers: under `[bes] connection = re_client`, with no `[bes] header`, those are the remote execution client's `http_headers`.
+//! `[bes] bazel_artifact_upload = false` keeps them in the stream.
+//!
 //! A client metadata entry whose key starts with `bes_meta_` becomes build metadata on the
 //! stream, under the rest of the key in upper case: `--client-metadata bes_meta_role=CI` sends
 //! `ROLE=CI`, the key BuildBuddy reads. Client metadata keys are snake_case, and BuildBuddy's

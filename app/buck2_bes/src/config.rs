@@ -377,15 +377,34 @@ where
         build_metadata.push((key.trim().to_owned(), value.to_owned()));
     }
 
+    // The RE client's settings, for uploads to its CAS, also without `[bes] connection`.
+    let parsed_re;
+    let re_client = match &re {
+        Some(re) => Some(re),
+        None => {
+            parsed_re = Buck2OssReConfiguration::from_legacy_config(config).ok();
+            parsed_re.as_ref()
+        }
+    };
+
     let set = |property: &str| get_trimmed(config, RE, property).is_some();
     let shared = set("address");
     let remote_services = BesRemoteServices {
         remote_cache: shared || set("action_cache_address") || set("cas_address"),
         remote_executor: shared || set("engine_address"),
     };
-    let re_client_cas_address = get_trimmed(config, RE, "cas_address")
+    let re_client_cas = get_trimmed(config, RE, "cas_address")
         .or_else(|| get_trimmed(config, RE, "address"))
-        .map(|address| grpc_backend(&address, re_tls_key).0);
+        .map(|address| grpc_backend(&address, re_tls_key));
+    // An upload to the RE CAS trusts what the RE client trusts, and shows its client certificate.
+    let re_client_tls = match (&re_client_cas, re_client) {
+        (Some((_, true)), Some(re)) => BesTls {
+            ca_certs: re.tls_ca_certs.clone(),
+            client_cert: re.tls_client_cert.clone(),
+        },
+        _ => BesTls::default(),
+    };
+    let re_client_cas_address = re_client_cas.map(|(address, _)| address);
 
     let defaults = BesConfig::default();
     let bes = BesConfig {
@@ -432,9 +451,12 @@ where
         bes_tls,
         build_metadata,
         event_format,
-        // The artifact uploader could dial `re_client_cas_address` with these headers and TLS
-        // files, but uploads stay off until they are tested against a CAS; see DESIGN-2.md.
-        bazel_artifact_upload: false,
+        bazel_artifact_upload: config
+            .parse(BuckconfigKeyRef {
+                section: "bes",
+                property: "bazel_artifact_upload",
+            })?
+            .unwrap_or(defaults.bazel_artifact_upload),
         upload_successful_action_events: config
             .parse(BuckconfigKeyRef {
                 section: "bes",
@@ -443,6 +465,7 @@ where
             .unwrap_or(true),
         bazel_artifact_upload_backend: get_trimmed(config, "bes", "bazel_artifact_upload_backend"),
         re_client_cas_address,
+        re_client_tls,
         bazel_artifact_upload_instance_name: get_trimmed(
             config,
             "bes",
@@ -637,7 +660,8 @@ mod tests {
             Some("grpcs://re.example:443")
         );
         assert!(bes.remote_services.remote_cache && bes.remote_services.remote_executor);
-        assert!(!bes.bazel_artifact_upload);
+        assert!(bes.bazel_artifact_upload);
+        assert_eq!(bes.re_client_tls.ca_certs.as_deref(), Some("ca.pem"));
 
         match resolve(&config, &EnvOverrides::default(), env_none).unwrap() {
             Resolved::Off(reason) => {
@@ -646,6 +670,53 @@ mod tests {
             }
             Resolved::On { .. } => panic!("expected no stream"),
         }
+    }
+
+    #[tokio::test]
+    async fn uploads_reach_the_re_cas_as_the_re_client_does_beside_a_bes_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".buckconfig",
+            "[cells]\n  root = .\n\n[bes]\n  backend = grpcs://bes.example:443\n\n[buck2_re_client]\n  cas_address = grpc://re.example:443\n  tls = true\n  tls_ca_certs = re-ca.pem\n  tls_client_cert = re-client.pem\n",
+        );
+        let config = load(dir.path(), &["buck2", "build"]).await;
+        let overrides = EnvOverrides {
+            tls_ca_certs: Some("bes-ca.pem".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let (bes, _) = on(resolve(&config, &overrides, env_none).unwrap());
+        assert!(bes.bazel_artifact_upload);
+        assert_eq!(bes.bes_tls.ca_certs.as_deref(), Some("bes-ca.pem"));
+        // `tls = true` wins over the address's `grpc://`, as it does for the RE client.
+        assert_eq!(
+            bes.re_client_cas_address.as_deref(),
+            Some("grpcs://re.example:443")
+        );
+        assert_eq!(
+            bes.re_client_tls,
+            BesTls {
+                ca_certs: Some("re-ca.pem".to_owned()),
+                client_cert: Some("re-client.pem".to_owned()),
+            }
+        );
+
+        // A CAS reached in plaintext gets no TLS files, and uploads can be turned off.
+        let config = load(
+            dir.path(),
+            &[
+                "buck2",
+                "build",
+                "-c",
+                "buck2_re_client.tls=false",
+                "-c",
+                "bes.bazel_artifact_upload=false",
+            ],
+        )
+        .await;
+        let (bes, _) = on(resolve(&config, &overrides, env_none).unwrap());
+        assert_eq!(bes.re_client_tls, BesTls::default());
+        assert!(!bes.bazel_artifact_upload);
     }
 
     #[tokio::test]
