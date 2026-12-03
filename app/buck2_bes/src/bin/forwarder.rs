@@ -34,7 +34,11 @@
 //!
 //! - `BUCK2_BES_FORWARDER_LOG_DIR`: where the helper writes one summary (`<trace id>.json`) and
 //!   one log (`<trace id>.log`) per command, by default `buck-out/v2/log/bes-forwarder`. The
-//!   daemon discards the helper's standard error, so the log holds what it would have said.
+//!   daemon discards the helper's standard error, so the log holds what it would have said, and
+//!   what its BES client logs, such as why a connection failed. The summary lists each stream
+//!   the drain did not see acknowledged, with the error that ended it.
+//! - `BUCK2_BES_FORWARDER_LOG`: which of the BES client's messages the log keeps, as a
+//!   `tracing` filter, by default `info`.
 //! - `BUCK2_BES_FORWARDER_TEE`: when set, the helper also saves its input there as
 //!   `<trace id>.pb.zst`, a log `buck2 log` commands read.
 //!
@@ -53,6 +57,9 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -65,7 +72,9 @@ use buck2_bes::config::config_args_from_argv;
 use buck2_bes::config::load_root_config;
 use buck2_bes::config::project_root;
 use buck2_bes::config::resolve;
+use buck2_bes::drain::DrainReport;
 use buck2_bes::drain::DrainScope;
+use buck2_bes::drain::StreamDrainOutcome;
 use buck2_bes::filter::command_start;
 use buck2_bes::filter::publishes_command;
 use buck2_bes::filter::should_send_event_data;
@@ -172,6 +181,68 @@ fn read_delimited(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// The helper's log, `<trace id>.log`: the lines it says and what its BES client logs through
+/// `tracing`, as they happen. What is written before the header names the trace waits in memory
+/// until the log is opened.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<LogState>>);
+
+#[derive(Default)]
+struct LogState {
+    waiting: Vec<u8>,
+    file: Option<fs::File>,
+}
+
+impl Log {
+    fn append(&self, bytes: &[u8]) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut state.file {
+            Some(file) => drop(file.write_all(bytes)),
+            None => state.waiting.extend_from_slice(bytes),
+        }
+    }
+
+    /// Opens the log as `<trace id>.log` in `dir`, once, and writes what waited.
+    fn open(&self, dir: &Path, trace_id: &str) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.file.is_some() || fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let Ok(mut file) = fs::File::create(dir.join(format!("{}.log", sanitize(trace_id)))) else {
+            return;
+        };
+        drop(file.write_all(&std::mem::take(&mut state.waiting)));
+        state.file = Some(file);
+    }
+
+    /// Sends the BES client's `tracing` messages to the log. `filter` is a `tracing` filter;
+    /// without one, the log keeps `info` and above.
+    fn install(&self, filter: Option<&str>) {
+        let filter = filter
+            .and_then(|filter| tracing_subscriber::EnvFilter::try_new(filter).ok())
+            .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
+        let log = self.clone();
+        drop(
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(move || log.clone())
+                .try_init(),
+        );
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.append(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Summary {
     trace_id: String,
@@ -185,10 +256,12 @@ struct Summary {
     results_url: Option<String>,
     drain_complete: Option<bool>,
     unacked_events: Option<u64>,
+    /// Each stream the drain did not see acknowledged: its invocation, how many events it
+    /// still held, and for one that failed, why.
+    unacked_streams: Vec<serde_json::Value>,
     elapsed_ms: u128,
     error: Option<String>,
-    /// What the helper would print, one line each; the daemon discards its standard error.
-    log: Vec<String>,
+    log: Log,
 }
 
 impl Summary {
@@ -205,15 +278,45 @@ impl Summary {
             "results_url": self.results_url,
             "drain_complete": self.drain_complete,
             "unacked_events": self.unacked_events,
+            "unacked_streams": self.unacked_streams,
             "elapsed_ms": self.elapsed_ms,
             "error": self.error,
         })
     }
 
+    /// Writes one line to the log; the daemon discards the helper's standard error.
     fn say(&mut self, line: String) {
-        let line = line.replace('\n', " ");
-        eprintln!("buck2-bes-forwarder: {line}");
-        self.log.push(line);
+        let mut line = line.replace('\n', " ");
+        line.push('\n');
+        self.log.append(line.as_bytes());
+    }
+
+    fn drained(&mut self, report: &DrainReport) {
+        self.drain_complete = Some(report.is_complete());
+        self.unacked_events = Some(report.unacked_events());
+        for stream in &report.streams {
+            let (outcome, events, error) = match &stream.outcome {
+                StreamDrainOutcome::Acked => continue,
+                StreamDrainOutcome::Pending { events } => ("pending", *events, None),
+                StreamDrainOutcome::Failed { events, error } => ("failed", *events, Some(error)),
+            };
+            self.unacked_streams.push(serde_json::json!({
+                "invocation_id": stream.invocation_id,
+                "outcome": outcome,
+                "events": events,
+                "error": error,
+            }));
+            self.say(match error {
+                Some(error) => format!(
+                    "the stream of {} failed with {events} events unacknowledged: {error}",
+                    stream.invocation_id
+                ),
+                None => format!(
+                    "the stream of {} still had {events} events unacknowledged when the drain ended",
+                    stream.invocation_id
+                ),
+            });
+        }
     }
 }
 
@@ -328,6 +431,7 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
         .ok_or_else(|| "the input ended before its header".to_owned())?;
     let header = buck2_data::Invocation::decode(header.as_slice()).map_err(|e| e.to_string())?;
     summary.trace_id = header.trace_id.clone().unwrap_or_default();
+    summary.log.open(&paths.log_dir, &summary.trace_id);
     summary.command_line = header.command_line_args.clone();
     summary.client_metadata = header
         .client_metadata
@@ -434,11 +538,11 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
         // A command whose start never came is published with what it sent.
         let _ = publish.decide(&client, true);
         match rt.block_on(client.drain(DrainScope::Shutdown, DRAIN_TIMEOUT)) {
-            Ok(report) => {
-                summary.drain_complete = Some(report.is_complete());
-                summary.unacked_events = Some(report.unacked_events());
+            Ok(report) => summary.drained(&report),
+            Err(e) => {
+                summary.say(format!("draining: {e:#}"));
+                summary.error = Some(format!("draining: {e:#}"));
             }
-            Err(e) => summary.error = Some(format!("draining: {e:#}")),
         }
     }
     Ok(())
@@ -466,6 +570,9 @@ fn main() {
     let start = Instant::now();
     let mut summary = Summary::default();
     let paths = paths();
+    summary
+        .log
+        .install(std::env::var("BUCK2_BES_FORWARDER_LOG").ok().as_deref());
     if let Err(e) = run(&mut summary, &paths) {
         summary.say(e.clone());
         summary.error = Some(e);
@@ -476,17 +583,81 @@ fn main() {
 }
 
 fn write_summary(dir: &Path, summary: &Summary) {
+    // A helper whose input ended before its header names no trace, and logs as `unknown`.
+    summary.log.open(dir, &summary.trace_id);
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let name = sanitize(&summary.trace_id);
     drop(fs::write(
-        dir.join(format!("{name}.json")),
+        dir.join(format!("{}.json", sanitize(&summary.trace_id))),
         serde_json::to_vec_pretty(&summary.to_json()).unwrap_or_default(),
     ));
-    let mut log = summary.log.join("\n");
-    if !log.is_empty() {
-        log.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_bes::drain::StreamDrain;
+
+    use super::*;
+
+    #[test]
+    fn the_summary_and_the_log_say_why_each_stream_was_not_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut summary = Summary {
+            trace_id: "trace".to_owned(),
+            ..Summary::default()
+        };
+        summary.log.open(dir.path(), &summary.trace_id);
+        let stream = |invocation_id: &str, outcome| StreamDrain {
+            invocation_id: invocation_id.to_owned(),
+            outcome,
+        };
+        summary.drained(&DrainReport {
+            streams: vec![
+                stream("acked", StreamDrainOutcome::Acked),
+                stream("pending", StreamDrainOutcome::Pending { events: 2 }),
+                stream(
+                    "failed",
+                    StreamDrainOutcome::Failed {
+                        events: 3,
+                        error: "status: Unavailable, message: \"tcp connect error\"".to_owned(),
+                    },
+                ),
+            ],
+        });
+
+        assert_eq!(summary.drain_complete, Some(false));
+        assert_eq!(summary.unacked_events, Some(5));
+        assert_eq!(
+            summary.to_json()["unacked_streams"],
+            serde_json::json!([
+                {"invocation_id": "pending", "outcome": "pending", "events": 2, "error": null},
+                {
+                    "invocation_id": "failed",
+                    "outcome": "failed",
+                    "events": 3,
+                    "error": "status: Unavailable, message: \"tcp connect error\"",
+                },
+            ])
+        );
+        let log = fs::read_to_string(dir.path().join("trace.log")).unwrap();
+        assert!(
+            log.contains("the stream of failed failed with 3 events unacknowledged: status: Unavailable, message: \"tcp connect error\""),
+            "{log}"
+        );
     }
-    drop(fs::write(dir.join(format!("{name}.log")), log));
+
+    #[test]
+    fn what_is_logged_before_the_header_reaches_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut summary = Summary::default();
+        summary.say("before".to_owned());
+        summary.trace_id = "trace".to_owned();
+        summary.log.open(dir.path(), &summary.trace_id);
+        summary.say("after".to_owned());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("trace.log")).unwrap(),
+            "before\nafter\n"
+        );
+    }
 }

@@ -46,10 +46,14 @@ rust_binary(
     name = "buck2-bes-forwarder",
     srcs = ["src/bin/forwarder.rs"],
     crate_root = "src/bin/forwarder.rs",
+    test_deps = [
+        "fbsource//third-party/rust:tempfile",
+    ],
     deps = [
         "fbsource//third-party/rust:prost",
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing-subscriber",
         "fbsource//third-party/rust:zstd",
         ":buck2_bes",
         "//buck2/app/buck2_cli_proto:buck2_cli_proto",
