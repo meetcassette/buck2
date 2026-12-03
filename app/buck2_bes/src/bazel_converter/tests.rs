@@ -4628,25 +4628,14 @@ fn command_profile_includes_buck_spans_and_lanes() {
     );
     assert_eq!(action_profile_event["args"]["remote_queue_time_ms"], 2);
 
-    let remote_stage_profile_event = trace_events
-        .iter()
-        .find(|event| event["name"] == "remote execute")
-        .expect("remote execute profile event");
-    assert_eq!(
-        remote_stage_profile_event["args"]["action_digest"],
-        "action-digest"
-    );
-    assert_eq!(
-        remote_stage_profile_event["args"]["remote_use_case"],
-        "buck2-default"
-    );
-    assert_eq!(
-        remote_stage_profile_event["args"]["action_key"],
-        "action-key"
-    );
-    assert_eq!(
-        remote_stage_profile_event["args"]["remote_platform"],
-        "container-image=linux"
+    // ExecutorStage spans (e.g. "remote execute") are intentionally excluded
+    // from the command profile to keep its size and clutter manageable; RE
+    // timing is still surfaced via the synthesized "RE *" phase spans checked
+    // below.
+    assert!(
+        !trace_events
+            .iter()
+            .any(|event| event["name"] == "remote execute")
     );
 
     let remote_request_profile_event = trace_events

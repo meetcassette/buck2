@@ -56,7 +56,7 @@ const RE_CLIENT_OPTION_VALUE: &str = "buck2_re_client";
 const RE_CLIENT_OPTION_SOURCE: &str = "buckconfig [buck2_re_client]";
 const STRUCT_TYPE_URL: &str = "type.googleapis.com/google.protobuf.Struct";
 const COMMAND_PROFILE_NAME: &str = "command.profile.gz";
-const MAX_PROFILE_SPANS: usize = 50_000;
+const MAX_PROFILE_SPANS: usize = 150_000;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct TargetKey {
@@ -2779,6 +2779,14 @@ impl CommandProfileBuilder {
         let Some(data) = span_start.data.as_ref() else {
             return;
         };
+        // ExecutorStage is the highest-volume span type (frequently >50% of all
+        // spans) -- fine-grained per-action sub-stages that flood the timeline
+        // and exhaust the span budget, dropping the tail of the build. Exclude
+        // them from the command profile; action-level and synthesized RE-phase
+        // spans carry the useful timing. Remove this guard to re-enable them.
+        if matches!(data, buck2_data::span_start_event::Data::ExecutorStage(_)) {
+            return;
+        }
         if let buck2_data::span_start_event::Data::Command(command) = data {
             self.command_name = Some(command_name(command));
             self.command_started_at_us = timestamp_micros(event.timestamp.as_ref());
@@ -2812,6 +2820,10 @@ impl CommandProfileBuilder {
         let Some(data) = span_end.data.as_ref() else {
             return;
         };
+        // See record_span_start: ExecutorStage spans are excluded from the profile.
+        if matches!(data, buck2_data::span_end_event::Data::ExecutorStage(_)) {
+            return;
+        }
         let duration_us = span_end
             .duration
             .as_ref()
