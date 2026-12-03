@@ -19,7 +19,7 @@ import "host_sharing.proto";
 package buck.data;
 
 // Fork-only fields added to upstream-owned messages use numbers 200000-262143, so a field upstream adds later cannot take the same number.
-// Each takes the next unused number across the whole file; the highest so far is 200000 (CommandExecutionMetadata.remote_execution_timing).
+// Each takes the next unused number across the whole file; the highest so far is 200002 (SpanEndEvent.remote_request).
 
 // A single event originating from Buck. Its semantics depend on the `data`
 // member.
@@ -95,6 +95,7 @@ message SpanStartEvent {
     ComputeDetailedAggregatedMetricsStart compute_detailed_aggregated_metrics =
         89;
     ReSubmitStart re_submit = 91;
+    RemoteRequestStart remote_request = 200001; // Fork-only.
     // Used in Buck unit tests.
     FakeStart fake = 999;
   }
@@ -149,6 +150,7 @@ message SpanEndEvent {
     ComputeDetailedAggregatedMetricsEnd compute_detailed_aggregated_metrics =
         89;
     ReSubmitEnd re_submit = 91;
+    RemoteRequestEnd remote_request = 200002; // Fork-only.
     // Used in Buck unit tests.
     FakeEnd fake = 999;
   }
@@ -4662,6 +4664,32 @@ message ReSubmitEnd {
   // taken. A hint of contention, not an exact count: other actions change it
   // concurrently.
   uint64 free_slots_hint = 4;
+}
+
+message RemoteRequestStart {
+  string service = 1;
+  string method = 2;
+  optional string action_digest = 3;
+  optional string action_id = 4;
+  optional string target = 5;
+  optional string action_mnemonic = 6;
+  string use_case = 7;
+  optional uint64 digest_count = 8;
+  optional uint64 bytes = 9;
+  optional bool upload_only_missing = 10;
+  optional bool skip_cache_lookup = 11;
+  map<string, string> details = 12;
+}
+
+message RemoteRequestEnd {
+  bool success = 1;
+  optional string error = 2;
+  optional string re_error_code = 3;
+  optional uint64 digest_count = 4;
+  optional uint64 bytes = 5;
+  optional bool cache_hit = 6;
+  optional uint64 ttl_seconds = 7;
+  map<string, string> details = 8;
 }
 
 message ConnectToInstallerStart {
