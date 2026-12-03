@@ -33,8 +33,13 @@ pub fn should_send_event_data(
                 Some(
                     Data::ActionExecution(..)
                     | Data::AnalysisStage(..)
+                    | Data::CacheUpload(..)
+                    | Data::DepFileUpload(..)
                     | Data::ExecutorStage(..)
-                    | Data::Load(..),
+                    | Data::Load(..)
+                    | Data::Materialization(..)
+                    | Data::RemoteRequest(..)
+                    | Data::ReUpload(..),
                 ) if preserve_bazel_logs => true,
                 None => false,
                 _ => false,
@@ -51,6 +56,13 @@ pub fn should_send_event_data(
                     }
                     should_send_action_execution(a, upload_successful_action_events)
                 }
+                // The command profile draws these.
+                Some(
+                    Data::AnalysisStage(..)
+                    | Data::ExecutorStage(..)
+                    | Data::RemoteRequest(..)
+                    | Data::ReUpload(..),
+                ) if preserve_bazel_logs => true,
                 Some(Data::Analysis(..)) => preserve_bazel_logs || !false,
                 Some(Data::Load(..)) => true,
                 Some(Data::CacheUpload(..)) => true,
@@ -152,4 +164,40 @@ fn get_is_cache_hit(details: &buck2_data::CommandExecutionDetails) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span_start(data: buck2_data::span_start_event::Data) -> buck2_data::buck_event::Data {
+        buck2_data::buck_event::Data::SpanStart(buck2_data::SpanStartEvent { data: Some(data) })
+    }
+
+    fn span_end(data: buck2_data::span_end_event::Data) -> buck2_data::buck_event::Data {
+        buck2_data::buck_event::Data::SpanEnd(buck2_data::SpanEndEvent {
+            data: Some(data),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn profile_spans_are_sent_only_for_bazel_logs() {
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+
+        let spans = [
+            span_start(Start::RemoteRequest(Default::default())),
+            span_end(End::RemoteRequest(Default::default())),
+            span_start(Start::ReUpload(Default::default())),
+            span_end(End::ReUpload(Default::default())),
+            span_start(Start::Materialization(Default::default())),
+            span_end(End::ExecutorStage(Default::default())),
+            span_end(End::AnalysisStage(Default::default())),
+        ];
+        for span in &spans {
+            assert!(should_send_event_data(span, true, true), "{span:?}");
+            assert!(!should_send_event_data(span, true, false), "{span:?}");
+        }
+    }
 }
