@@ -11,6 +11,28 @@
 //! The events a BES stream is sent, as the in-daemon sink chose them. The forwarded stream
 //! holds every event of the command, most of which a BES server has no use for.
 
+/// Whether a command's events are published at all. An editor runs `buck2 lsp` for hours and
+/// `buck2 starlark` lint and typecheck on every save, and each would be an invocation of its own
+/// on the server; so are the debugger's `starlark debug-attach` sessions. None of them builds.
+pub fn publishes_command(command: &buck2_data::CommandStart) -> bool {
+    use buck2_data::command_start::Data;
+
+    !matches!(
+        command.data,
+        Some(Data::Lsp(..) | Data::Starlark(..) | Data::StarlarkDebugAttach(..))
+    )
+}
+
+/// The command's start, when `data` is the event that starts it.
+pub fn command_start(data: &buck2_data::buck_event::Data) -> Option<&buck2_data::CommandStart> {
+    match data {
+        buck2_data::buck_event::Data::SpanStart(buck2_data::SpanStartEvent {
+            data: Some(buck2_data::span_start_event::Data::Command(command)),
+        }) => Some(command),
+        _ => None,
+    }
+}
+
 pub fn should_send_event_data(
     data: &buck2_data::buck_event::Data,
     upload_successful_action_events: bool,
@@ -181,6 +203,37 @@ mod tests {
             data: Some(data),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn editor_commands_are_not_published() {
+        use buck2_data::command_start::Data;
+
+        let start = |data: Data| buck2_data::CommandStart {
+            data: Some(data),
+            ..Default::default()
+        };
+        assert!(!publishes_command(&start(Data::Lsp(Default::default()))));
+        assert!(!publishes_command(&start(Data::Starlark(
+            Default::default()
+        ))));
+        assert!(!publishes_command(&start(Data::StarlarkDebugAttach(
+            Default::default()
+        ))));
+        assert!(publishes_command(&start(Data::Build(Default::default()))));
+        assert!(publishes_command(&start(Data::Test(Default::default()))));
+        assert!(publishes_command(&buck2_data::CommandStart::default()));
+
+        let event = span_start(buck2_data::span_start_event::Data::Command(start(
+            Data::Lsp(Default::default()),
+        )));
+        assert!(command_start(&event).is_some_and(|command| !publishes_command(command)));
+        assert!(
+            command_start(&span_start(buck2_data::span_start_event::Data::Load(
+                Default::default()
+            )))
+            .is_none()
+        );
     }
 
     #[test]

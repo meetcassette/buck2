@@ -42,6 +42,9 @@
 //! stream, under the rest of the key in upper case: `--client-metadata bes_meta_role=CI` sends
 //! `ROLE=CI`, the key BuildBuddy reads. Client metadata keys are snake_case, and BuildBuddy's
 //! build metadata keys are upper case.
+//!
+//! The events of `buck2 lsp`, `buck2 starlark` and `buck2 starlark debug-attach` are not
+//! published: an editor runs them for hours or on every save, and none of them builds.
 
 use std::fs;
 use std::io;
@@ -63,6 +66,8 @@ use buck2_bes::config::load_root_config;
 use buck2_bes::config::project_root;
 use buck2_bes::config::resolve;
 use buck2_bes::drain::DrainScope;
+use buck2_bes::filter::command_start;
+use buck2_bes::filter::publishes_command;
 use buck2_bes::filter::should_send_event_data;
 use buck2_cli_proto::command_progress::Progress;
 use buck2_wrapper_common::invocation_id::TraceId;
@@ -72,6 +77,52 @@ use prost::Message as _;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(240);
 
 const CATEGORY: &str = "buck2_events";
+
+/// The most events held while the command's start has not said whether it is published. The
+/// start is among a command's first events; past this many, the command is published.
+const MAX_HELD_EVENTS: usize = 10_000;
+
+/// Whether the command's events go to the stream, which its start decides.
+enum Publish {
+    /// Not known yet: the events so far, offered once the command's start says to.
+    Undecided(Vec<Message>),
+    Yes,
+    No,
+}
+
+impl Publish {
+    fn offer(&mut self, client: &BesClient, message: Message) -> bool {
+        match self {
+            Publish::Undecided(held) => {
+                held.push(message);
+                if held.len() >= MAX_HELD_EVENTS {
+                    let _ = self.decide(client, true);
+                }
+                true
+            }
+            Publish::Yes => {
+                client.offer(message);
+                true
+            }
+            Publish::No => false,
+        }
+    }
+
+    /// Decides, once, and returns how many held events that drops.
+    fn decide(&mut self, client: &BesClient, publish: bool) -> u64 {
+        let Publish::Undecided(held) = std::mem::replace(self, Publish::No) else {
+            return 0;
+        };
+        if !publish {
+            return held.len() as u64;
+        }
+        for message in held {
+            client.offer(message);
+        }
+        *self = Publish::Yes;
+        0
+    }
+}
 
 struct Paths {
     log_dir: PathBuf,
@@ -306,6 +357,7 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
         summary.say(format!("streaming to {}; results at {url}", summary.bes));
     }
 
+    let mut publish = Publish::Undecided(Vec::new());
     loop {
         let msg = match read_delimited(&mut decoder) {
             Ok(Some(m)) => m,
@@ -339,6 +391,17 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
                 let Some((client, filter)) = &client else {
                     continue;
                 };
+                if let Some(command) = command_start(data)
+                    && matches!(publish, Publish::Undecided(_))
+                {
+                    let publishes = publishes_command(command);
+                    if !publishes {
+                        summary.say(
+                            "not published: lsp and starlark commands are not builds".to_owned(),
+                        );
+                    }
+                    summary.events_offered -= publish.decide(client, publishes);
+                }
                 if !should_send_event_data(
                     data,
                     filter.upload_successful_action_events,
@@ -349,12 +412,14 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
                 let key = TraceId::from_str(&event.trace_id)
                     .map(|t| t.hash())
                     .unwrap_or_default();
-                client.offer(Message {
+                let message = Message {
                     category: CATEGORY.to_owned(),
                     message: event.encode_to_vec(),
                     message_key: Some(key),
-                });
-                summary.events_offered += 1;
+                };
+                if publish.offer(client, message) {
+                    summary.events_offered += 1;
+                }
             }
             Some(Progress::Result(result)) => summary.result = Some(result_kind(&result)),
             Some(Progress::PartialResult(_)) | None => {}
@@ -366,6 +431,8 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
     }
 
     if let Some((client, _)) = client {
+        // A command whose start never came is published with what it sent.
+        let _ = publish.decide(&client, true);
         match rt.block_on(client.drain(DrainScope::Shutdown, DRAIN_TIMEOUT)) {
             Ok(report) => {
                 summary.drain_complete = Some(report.is_complete());
