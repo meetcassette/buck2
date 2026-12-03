@@ -4717,11 +4717,9 @@ fn critical_path_spans_synthesized_on_critical_path_thread() {
     append_critical_path_spans(&mut spans, Some(1_000), &critical_path);
 
     assert_eq!(spans.len(), 2);
-    assert!(
-        spans
-            .iter()
-            .all(|s| s.lane == ProfileLane::CriticalPath && s.category == "critical path")
-    );
+    assert!(spans.iter().all(
+        |s| s.lane == ProfileLane::CriticalPath && s.category == "critical path component"
+    ));
     assert_eq!(spans[0].name, "load //pkg");
     assert_eq!(spans[0].start_us, 1_000); // command_start(1000) + offset 0ns
     assert_eq!(spans[0].duration_us, 100);
@@ -4982,7 +4980,7 @@ fn final_completed_update_links_actions_to_target() {
         .as_ref()
         .expect("successful action primary output");
     assert_eq!(primary_output.name, "buck-out/main.o");
-    assert_eq!(primary_output.digest, "abcd:10");
+    assert_eq!(primary_output.digest, "abcd");
     assert_eq!(primary_output.length, 10);
     assert!(primary_output.file.is_none());
 
@@ -5020,7 +5018,7 @@ fn final_completed_update_links_actions_to_target() {
     assert_eq!(completed.important_output.len(), 1);
     let important_output = &completed.important_output[0];
     assert_eq!(important_output.name, "buck-out/main.o");
-    assert_eq!(important_output.digest, "abcd:10");
+    assert_eq!(important_output.digest, "abcd");
     assert_eq!(important_output.length, 10);
     let target_summary = final_events
         .iter()
@@ -5114,7 +5112,7 @@ fn final_completed_update_reports_directory_outputs() {
     assert_eq!(completed.directory_output.len(), 1);
     let directory = &completed.directory_output[0];
     assert_eq!(directory.name, "buck-out/main.resources");
-    assert_eq!(directory.digest, "tree-digest:42");
+    assert_eq!(directory.digest, "tree-digest");
     assert_eq!(directory.length, 42);
     assert!(directory.file.is_none());
     assert_eq!(completed.output_group.len(), 1);
@@ -5132,7 +5130,7 @@ fn final_completed_update_reports_directory_outputs() {
         .expect("NamedSetOfFiles event");
     assert_eq!(named_set.files.len(), 1);
     assert_eq!(named_set.files[0].name, "buck-out/main.resources");
-    assert_eq!(named_set.files[0].digest, "tree-digest:42");
+    assert_eq!(named_set.files[0].digest, "tree-digest");
     assert_eq!(named_set.files[0].length, 42);
     assert!(named_set.files[0].file.is_none());
 }

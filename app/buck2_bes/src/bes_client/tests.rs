@@ -234,6 +234,93 @@ fn test_artifact_upload_config() -> BazelArtifactUploadConfig {
     }
 }
 
+fn build_tool_logs_event(contents: &[u8]) -> bazel_bep_proto::build_event_stream::BuildEvent {
+    bazel_bep_proto::build_event_stream::BuildEvent {
+        id: None,
+        children: Vec::new(),
+        payload: Some(
+            bazel_bep_proto::build_event_stream::build_event::Payload::BuildToolLogs(
+                bazel_bep_proto::build_event_stream::BuildToolLogs {
+                    log: vec![bazel_bep_proto::build_event_stream::File {
+                        name: "command.profile.gz".to_owned(),
+                        path_prefix: Vec::new(),
+                        file: Some(bazel_bep_proto::build_event_stream::file::File::Contents(
+                            contents.to_vec(),
+                        )),
+                        digest: String::new(),
+                        length: 0,
+                    }],
+                },
+            ),
+        ),
+        last_message: false,
+    }
+}
+
+fn build_tool_log(
+    event: &bazel_bep_proto::build_event_stream::BuildEvent,
+) -> &bazel_bep_proto::build_event_stream::File {
+    let Some(bazel_bep_proto::build_event_stream::build_event::Payload::BuildToolLogs(logs)) =
+        event.payload.as_ref()
+    else {
+        panic!("expected build tool logs");
+    };
+    &logs.log[0]
+}
+
+#[tokio::test]
+async fn upload_event_files_uploads_an_inline_build_tool_log_under_its_bare_digest() {
+    let contents = b"profile";
+    let mut hasher = Sha256::new();
+    hasher.update(contents);
+    let hash = lower_hex(&hasher.finalize());
+    let mut uploader = BazelArtifactUploader::new(test_artifact_upload_config(), Arc::default());
+    let mut event = build_tool_logs_event(contents);
+
+    uploader.upload_event_files(&mut event).await;
+
+    assert_eq!(uploader.test_writes.len(), 1);
+    let log = build_tool_log(&event);
+    assert_eq!(log.digest, hash);
+    assert_eq!(log.length, 7);
+    assert_eq!(
+        log.file,
+        Some(bazel_bep_proto::build_event_stream::file::File::Uri(
+            format!("bytestream://localhost:1985/remote/instance/blobs/{hash}/7")
+        ))
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_upload_server_is_tried_once_per_stream() {
+    let counters = Arc::new(CounterState::default());
+    let mut uploader = BazelArtifactUploader::new(
+        BazelArtifactUploadConfig {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            grpc_timeout: Duration::from_millis(200),
+            ..test_artifact_upload_config()
+        },
+        counters.clone(),
+    );
+
+    let mut event = build_tool_logs_event(b"profile");
+    uploader.upload_event_files(&mut event).await;
+    assert!(matches!(
+        build_tool_log(&event).file,
+        Some(bazel_bep_proto::build_event_stream::file::File::Contents(_))
+    ));
+    assert!(uploader.gave_up);
+    assert_eq!(counters.snapshot().failures_internal_error, 1);
+
+    let mut event = build_tool_logs_event(b"stderr");
+    uploader.upload_event_files(&mut event).await;
+    assert!(matches!(
+        build_tool_log(&event).file,
+        Some(bazel_bep_proto::build_event_stream::file::File::Contents(_))
+    ));
+    assert_eq!(counters.snapshot().failures_internal_error, 1);
+}
+
 #[tokio::test]
 async fn upload_event_files_adds_named_set_uris_from_digest() {
     let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -444,7 +531,7 @@ async fn upload_event_files_uploads_named_set_local_files() {
     else {
         panic!("expected named set");
     };
-    assert_eq!(files.files[0].digest, format!("{hash}:3"));
+    assert_eq!(files.files[0].digest, hash);
     assert_eq!(files.files[0].length, 3);
     let uri = match files.files[0].file.as_ref() {
         Some(bazel_bep_proto::build_event_stream::file::File::Uri(uri)) => uri,
@@ -587,7 +674,7 @@ async fn upload_event_files_streams_oversized_named_set_local_files() {
     else {
         panic!("expected named set");
     };
-    assert_eq!(files.files[0].digest, format!("{hash}:6"));
+    assert_eq!(files.files[0].digest, hash);
     assert_eq!(files.files[0].length, 6);
     let uri = match files.files[0].file.as_ref() {
         Some(bazel_bep_proto::build_event_stream::file::File::Uri(uri)) => uri,

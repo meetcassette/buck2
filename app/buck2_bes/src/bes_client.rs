@@ -501,9 +501,10 @@ struct BazelArtifactUploader {
     config: BazelArtifactUploadConfig,
     counters: Arc<CounterState>,
     client: Option<ByteStreamClient<Channel>>,
-    /// An upload of this stream's ran out of time. The rest of its files are not uploaded: each
-    /// would hold the worker, and every event queued behind it, for as long again.
-    timed_out: bool,
+    /// An upload of this stream's ran out of time, or found the server unavailable. The rest of
+    /// its files are not uploaded: each would hold the worker, and every event queued behind it,
+    /// for as long again.
+    gave_up: bool,
     /// A failed upload has been reported. The files stay inline, where BuildBuddy shows none of
     /// them, so one warning says why; one per file would bury the console.
     reported_failure: bool,
@@ -555,7 +556,7 @@ impl BazelArtifactUploader {
             config,
             counters,
             client: None,
-            timed_out: false,
+            gave_up: false,
             reported_failure: false,
             repo_path: None,
             directory_outputs: BuckMutSet::default(),
@@ -680,10 +681,16 @@ impl BazelArtifactUploader {
         else {
             return;
         };
-        if file.name == "primary_output"
-            || contents.is_empty()
-            || contents.len() > self.config.max_bytes
-        {
+        if file.name == "primary_output" || contents.is_empty() {
+            return;
+        }
+        if contents.len() > self.config.max_bytes {
+            tracing::warn!(
+                "BES sink: not uploading `{}` ({} bytes, over bes.bazel_artifact_upload_max_bytes = {}); it stays inline, which bb-portal ignores",
+                file.name,
+                contents.len(),
+                self.config.max_bytes
+            );
             return;
         }
         let contents = contents.clone();
@@ -699,7 +706,7 @@ impl BazelArtifactUploader {
         &mut self,
         file: &mut bazel_bep_proto::build_event_stream::File,
     ) -> bool {
-        if file.file.is_some() {
+        if file.file.is_some() || self.gave_up {
             return false;
         }
         let Some(path) = self.local_file_path(file) else {
@@ -791,7 +798,8 @@ impl BazelArtifactUploader {
             &hash,
             size,
         );
-        Some((uri, format!("{hash}:{size}"), size))
+        // BEP's File.digest is the bare hex hash, which bb-portal reads; the size is `length`.
+        Some((uri, hash, size))
     }
 
     /// Starts `request`'s write and returns whether it started, after waiting for a slot when
@@ -804,7 +812,7 @@ impl BazelArtifactUploader {
                 response.committed_size == size || response.committed_size == -1
             });
         }
-        if self.timed_out {
+        if self.gave_up {
             return false;
         }
         self.reap_finished_uploads();
@@ -908,17 +916,13 @@ impl BazelArtifactUploader {
     }
 
     fn record_failure(&mut self, status: Status) {
-        if status.code() == tonic::Code::DeadlineExceeded {
-            if !self.timed_out {
-                self.timed_out = true;
-                self.client = None;
-                tracing::warn!(
-                    "BES sink: artifact upload to {} gave up, and this stream uploads no more: {}",
-                    self.config.endpoint,
-                    status.message()
-                );
+        if gives_up_uploads(&status) {
+            self.give_up(&status);
+            if status.code() == tonic::Code::DeadlineExceeded {
+                self.counters.inc_failures_timed_out();
+            } else {
+                self.counters.inc_failures_internal_error();
             }
-            self.counters.inc_failures_timed_out();
         } else {
             self.counters.inc_failures_internal_error();
             if !self.reported_failure {
@@ -930,6 +934,22 @@ impl BazelArtifactUploader {
                 );
             }
         }
+    }
+
+    /// Stops this stream's uploads after one that timed out or could not reach the server: an
+    /// unreachable server would cost every later file a connect timeout of its own.
+    fn give_up(&mut self, status: &Status) {
+        if self.gave_up {
+            return;
+        }
+        self.gave_up = true;
+        // The cached channel may be the one that went quiet. A later stream dials again.
+        self.client = None;
+        tracing::warn!(
+            "BES sink: artifact upload to {} gave up, and this stream uploads no more: {}",
+            self.config.endpoint,
+            status.message()
+        );
     }
 
     async fn client(&mut self) -> Result<ByteStreamClient<Channel>, Status> {
@@ -964,7 +984,8 @@ impl BazelArtifactUploader {
             &hash,
             size,
         );
-        Some((uri, format!("{hash}:{size}"), size))
+        // BEP's File.digest is the bare hex hash, which bb-portal reads; the size is `length`.
+        Some((uri, hash, size))
     }
 
     #[cfg(test)]
@@ -1018,14 +1039,14 @@ impl BazelArtifactUploader {
         &mut self,
         outbound: impl futures::Stream<Item = WriteRequest> + Send + 'static,
     ) -> Result<google_grpc_proto::google::bytestream::WriteResponse, Status> {
-        if self.timed_out {
+        if self.gave_up {
             return Err(Status::deadline_exceeded(
-                "an earlier artifact upload of this stream timed out",
+                "an earlier artifact upload of this stream gave up",
             ));
         }
         let result = self.write_with_progress_timeout(outbound).await;
         if let Err(status) = &result
-            && status.code() != tonic::Code::DeadlineExceeded
+            && !gives_up_uploads(status)
             && !self.reported_failure
         {
             self.reported_failure = true;
@@ -1036,17 +1057,14 @@ impl BazelArtifactUploader {
             );
         }
         if let Err(status) = &result
-            && status.code() == tonic::Code::DeadlineExceeded
+            && gives_up_uploads(status)
         {
-            self.timed_out = true;
-            // The cached channel may be the one that went quiet. A later stream dials again.
-            self.client = None;
-            self.counters.inc_failures_timed_out();
-            tracing::warn!(
-                "BES sink: artifact upload to {} gave up, and this stream uploads no more: {}",
-                self.config.endpoint,
-                status.message()
-            );
+            self.give_up(status);
+            if status.code() == tonic::Code::DeadlineExceeded {
+                self.counters.inc_failures_timed_out();
+            } else {
+                self.counters.inc_failures_internal_error();
+            }
         }
         result
     }
@@ -1279,6 +1297,15 @@ fn bytestream_uri(authority: &str, instance_name: &str, hash: &str, size: i64) -
         format!("{}/", instance_name.trim_matches('/'))
     };
     format!("bytestream://{authority}/{prefix}blobs/{hash}/{size}")
+}
+
+/// Whether a failed upload means the rest of the stream's uploads would fail the same way, slowly:
+/// it ran out of time, or the server could not be reached.
+fn gives_up_uploads(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::DeadlineExceeded | tonic::Code::Unavailable
+    )
 }
 
 /// Whether a file's digest has the form of a CAS digest: 64 lowercase hex characters, as SHA-256
