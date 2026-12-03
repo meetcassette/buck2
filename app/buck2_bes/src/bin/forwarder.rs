@@ -54,6 +54,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use buck2_bes::bes_client::BesClient;
+use buck2_bes::bes_client::BesEventFormat;
 use buck2_bes::bes_client::Message;
 use buck2_bes::config::EnvOverrides;
 use buck2_bes::config::Resolved;
@@ -180,12 +181,20 @@ fn result_kind(result: &buck2_cli_proto::CommandResult) -> String {
     }
 }
 
+/// Which events the stream is offered, as the in-daemon sink chose them for its settings.
+#[derive(Clone, Copy)]
+struct EventFilter {
+    upload_successful_action_events: bool,
+    /// A Bazel-format stream also gets the spans its converter draws in the command profile.
+    preserve_bazel_logs: bool,
+}
+
 /// Without a client, `summary.bes` holds the one line that says why.
 fn client_for(
     summary: &mut Summary,
     header: &buck2_data::Invocation,
     rt: &tokio::runtime::Runtime,
-) -> Option<BesClient> {
+) -> Option<(BesClient, EventFilter)> {
     let root = match project_root() {
         Ok(root) => root,
         Err(e) => {
@@ -244,10 +253,14 @@ fn client_for(
         }));
     summary.bes = bes.bes_backend.clone().unwrap_or_default();
     summary.results_url = results_url.map(|url| format!("{url}{}", summary.trace_id));
+    let filter = EventFilter {
+        upload_successful_action_events: bes.upload_successful_action_events,
+        preserve_bazel_logs: bes.event_format == BesEventFormat::Bazel,
+    };
     // SAFETY: called once, before any thread of this process but the runtime's starts.
     let fb = unsafe { fbinit::perform_init() };
     match BesClient::new(fb, bes) {
-        Ok(client) => Some(client),
+        Ok(client) => Some((client, filter)),
         Err(e) => {
             summary.bes = format!("BES off: starting the client: {e:#}");
             None
@@ -323,20 +336,25 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
                 let Some(data) = event.data.as_ref() else {
                     continue;
                 };
-                if !should_send_event_data(data, true, false) {
+                let Some((client, filter)) = &client else {
+                    continue;
+                };
+                if !should_send_event_data(
+                    data,
+                    filter.upload_successful_action_events,
+                    filter.preserve_bazel_logs,
+                ) {
                     continue;
                 }
-                if let Some(client) = &client {
-                    let key = TraceId::from_str(&event.trace_id)
-                        .map(|t| t.hash())
-                        .unwrap_or_default();
-                    client.offer(Message {
-                        category: CATEGORY.to_owned(),
-                        message: event.encode_to_vec(),
-                        message_key: Some(key),
-                    });
-                    summary.events_offered += 1;
-                }
+                let key = TraceId::from_str(&event.trace_id)
+                    .map(|t| t.hash())
+                    .unwrap_or_default();
+                client.offer(Message {
+                    category: CATEGORY.to_owned(),
+                    message: event.encode_to_vec(),
+                    message_key: Some(key),
+                });
+                summary.events_offered += 1;
             }
             Some(Progress::Result(result)) => summary.result = Some(result_kind(&result)),
             Some(Progress::PartialResult(_)) | None => {}
@@ -347,7 +365,7 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
         enc.finish().ok();
     }
 
-    if let Some(client) = client {
+    if let Some((client, _)) = client {
         match rt.block_on(client.drain(DrainScope::Shutdown, DRAIN_TIMEOUT)) {
             Ok(report) => {
                 summary.drain_complete = Some(report.is_complete());
