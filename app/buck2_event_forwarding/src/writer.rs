@@ -55,8 +55,8 @@ const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_HELPERS: usize = 16;
 
 /// Starts the helper that the daemon's `event_forwarding` settings name for each command whose
-/// client metadata has a non-blank value for one of the settings' trigger keys, and writes it the
-/// command's event log.
+/// client metadata has a non-blank value for one of the settings' trigger keys, or for every
+/// command when the settings say `always`, and writes it the command's event log.
 pub(crate) struct EventForwarder(Arc<Shared>);
 
 struct Shared {
@@ -82,13 +82,14 @@ impl CommandLifecycleObserver for EventForwarder {
             return None;
         }
         // For a key with several entries, the last one wins.
-        let triggered = settings.trigger_client_metadata().iter().any(|key| {
-            command
-                .client_metadata
-                .iter()
-                .rfind(|metadata| metadata.key == *key)
-                .is_some_and(|metadata| !metadata.value.trim().is_empty())
-        });
+        let triggered = settings.always()
+            || settings.trigger_client_metadata().iter().any(|key| {
+                command
+                    .client_metadata
+                    .iter()
+                    .rfind(|metadata| metadata.key == *key)
+                    .is_some_and(|metadata| !metadata.value.trim().is_empty())
+            });
         if !triggered {
             return None;
         }
@@ -815,6 +816,50 @@ mod tests {
             r#"{"enabled": true, "helper": "tools/helper", "trigger_client_metadata": []}"#,
         ] {
             let command = TestCommand {
+                settings: settings(json),
+                ..TestCommand::new()
+            };
+            assert!(command.start(&harness).is_none(), "{json}");
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(harness.helpers_started(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn always_starts_a_helper_for_a_command_without_a_trigger_value() {
+        let mut harness = Harness::new();
+        for json in [
+            r#"{"enabled": true, "helper": "tools/helper", "always": true}"#,
+            r#"{"enabled": true, "helper": "tools/helper", "always": true, "trigger_client_metadata": ["session"]}"#,
+        ] {
+            let command = TestCommand {
+                client_metadata: vec![metadata("id", "agent")],
+                settings: settings(json),
+                ..TestCommand::new()
+            };
+            let _observer = command.start(&harness).expect(json);
+            let mut helper = harness.helper().await;
+            assert_eq!(helper.program, command.helper_path(), "{json}");
+            assert_eq!(
+                helper.header().await.client_metadata,
+                command.client_metadata,
+                "{json}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn always_needs_event_forwarding_on_and_a_helper() {
+        let mut harness = Harness::new();
+        for json in [
+            r#"{"helper": "tools/helper", "always": true}"#,
+            r#"{"enabled": false, "helper": "tools/helper", "always": true}"#,
+            r#"{"enabled": true, "always": true}"#,
+            r#"{"enabled": true, "helper": "", "always": true}"#,
+            r#"{"enabled": true, "helper": "tools/helper", "always": false}"#,
+        ] {
+            let command = TestCommand {
+                client_metadata: vec![],
                 settings: settings(json),
                 ..TestCommand::new()
             };

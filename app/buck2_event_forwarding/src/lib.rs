@@ -16,9 +16,10 @@
 //! list trigger keys (`event_forwarding.trigger_client_metadata`), the daemon starts the helper
 //! once for each command whose client metadata has a non-blank value for one of the trigger keys,
 //! as the command starts: with no arguments, in the project root, with the daemon's environment,
-//! its standard input a pipe, and its standard output and error discarded. Only the repository's
-//! `.bucksettings.toml` and rollouts set the three settings: local settings files and `--setting`
-//! cannot change them.
+//! its standard input a pipe, and its standard output and error discarded. With
+//! `event_forwarding.always` set, every command starts the helper, whatever its client metadata.
+//! Only the repository's `.bucksettings.toml` and rollouts set these settings: local settings
+//! files and `--setting` cannot change them.
 //!
 //! A command's client metadata comes from `BUCK2_CLIENT_METADATA`, from the environment variables
 //! that the `client_metadata.env_vars` setting names, which replace entries with the same keys, and

@@ -15,7 +15,8 @@ use buck2_settings_derive::buck_settings_section;
 #[buck_settings_section(name = "event_forwarding", version = 0, scope = daemon)]
 pub struct EventForwarding {
     /// Whether the daemon starts the helper for each command whose client metadata has a
-    /// non-blank value for one of the `trigger_client_metadata` keys.
+    /// non-blank value for one of the `trigger_client_metadata` keys, or for every command when
+    /// `always` is set.
     // Enforcement control: nothing local may turn it on.
     #[setting(internal_default = false, oss_default = false, overridable_in())]
     enabled: Option<bool>,
@@ -28,4 +29,8 @@ pub struct EventForwarding {
     // Enforcement control: nothing local may widen which commands start the helper.
     #[setting(internal_default = Vec::new(), oss_default = Vec::new(), overridable_in())]
     trigger_client_metadata: Option<Vec<String>>,
+    /// Whether the daemon starts the helper for every command, whatever its client metadata.
+    // Enforcement control: nothing local may widen which commands start the helper.
+    #[setting(internal_default = false, oss_default = false, overridable_in())]
+    always: Option<bool>,
 }
