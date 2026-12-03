@@ -39,7 +39,9 @@ pub fn should_send_event_data(
                     | Data::Load(..)
                     | Data::Materialization(..)
                     | Data::RemoteRequest(..)
-                    | Data::ReUpload(..),
+                    | Data::ReUpload(..)
+                    | Data::TestDiscovery(..)
+                    | Data::TestRun(..),
                 ) if preserve_bazel_logs => true,
                 None => false,
                 _ => false,
@@ -192,6 +194,8 @@ mod tests {
             span_start(Start::ReUpload(Default::default())),
             span_end(End::ReUpload(Default::default())),
             span_start(Start::Materialization(Default::default())),
+            span_start(Start::TestDiscovery(Default::default())),
+            span_start(Start::TestRun(Default::default())),
             span_end(End::ExecutorStage(Default::default())),
             span_end(End::AnalysisStage(Default::default())),
         ];
