@@ -4962,6 +4962,12 @@ fn final_completed_update_links_actions_to_target() {
         )),
     );
 
+    assert_eq!(action[0].id, Some(configuration_event_id("cfg".to_owned())));
+    assert!(matches!(
+        action[0].payload,
+        Some(build_event::Payload::Configuration(_))
+    ));
+    let action = &action[1..];
     let Some(build_event_id::Id::ActionCompleted(action_id)) =
         action[0].id.as_ref().and_then(|id| id.id.as_ref())
     else {
@@ -6260,6 +6266,12 @@ fn target_action_and_test_events_use_stable_ids() {
             .any(|event| matches!(event.payload, Some(build_event::Payload::Completed(_))))
     );
 
+    assert_eq!(action[0].id, Some(configuration_event_id("cfg".to_owned())));
+    assert!(matches!(
+        action[0].payload,
+        Some(build_event::Payload::Configuration(_))
+    ));
+    let action = &action[1..];
     let Some(build_event_id::Id::ActionCompleted(action_id)) =
         action[0].id.as_ref().and_then(|id| id.id.as_ref())
     else {
