@@ -100,6 +100,7 @@ struct FinishedEventSignature {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ProfileLane {
     Command,
+    CriticalPath,
     Loading,
     Analysis,
     Actions,
@@ -115,6 +116,7 @@ impl ProfileLane {
     fn label(self) -> &'static str {
         match self {
             Self::Command => "Buck2 command",
+            Self::CriticalPath => "Critical Path",
             Self::Loading => "Buck2 loading",
             Self::Analysis => "Buck2 analysis",
             Self::Actions => "Buck2 actions",
@@ -130,6 +132,7 @@ impl ProfileLane {
     fn track_base(self) -> u64 {
         match self {
             Self::Command => 1,
+            Self::CriticalPath => 400,
             Self::Loading => 1_000,
             Self::Analysis => 2_000,
             Self::Actions => 3_000,
@@ -195,6 +198,7 @@ struct CommandProfileBuilder {
     completed_spans: Vec<ProfileCompletedSpan>,
     next_synthetic_span_id: u64,
     dropped_spans: usize,
+    critical_path: Vec<buck2_data::CriticalPathEntry2>,
 }
 
 #[derive(Debug, Default)]
@@ -1674,6 +1678,7 @@ impl BazelEventConverter {
                 }
             }
             Some(buck2_data::instant_event::Data::BuildGraphInfo(info)) => {
+                self.command_profile.record_critical_path(info);
                 let mut metadata = BTreeMap::new();
                 if info.num_nodes > 0 {
                     metadata.insert(
@@ -2771,6 +2776,12 @@ impl BazelEventConverter {
 }
 
 impl CommandProfileBuilder {
+    fn record_critical_path(&mut self, info: &buck2_data::BuildGraphExecutionInfo) {
+        if !info.critical_path2.is_empty() {
+            self.critical_path = info.critical_path2.clone();
+        }
+    }
+
     fn record_span_start(
         &mut self,
         event: &buck2_data::BuckEvent,
@@ -3023,6 +3034,7 @@ impl CommandProfileBuilder {
                 args: fallback.args,
             });
         }
+        append_critical_path_spans(&mut spans, self.command_started_at_us, &self.critical_path);
         let base_us = self
             .command_started_at_us
             .or_else(|| spans.iter().map(|span| span.start_us).min())
@@ -6264,6 +6276,98 @@ fn extend_json_map(
 ) {
     for (key, value) in more {
         args.insert(key, value);
+    }
+}
+
+/// Synthesize a "Critical Path" thread from buck2's BuildGraphExecutionInfo
+/// (`critical_path2`), matching Bazel's convention of a dedicated Critical Path
+/// thread in the profile. Each entry is placed at its `start_offset_ns` from the
+/// command start (falling back to sequential placement when offsets are absent).
+fn append_critical_path_spans(
+    spans: &mut Vec<ProfileCompletedSpan>,
+    command_started_at_us: Option<i64>,
+    critical_path: &[buck2_data::CriticalPathEntry2],
+) {
+    if critical_path.is_empty() {
+        return;
+    }
+    let command_start = command_started_at_us
+        .or_else(|| spans.iter().map(|span| span.start_us).min())
+        .unwrap_or_default();
+
+    let mut cursor = command_start;
+    for entry in critical_path {
+        let duration_us = entry
+            .duration
+            .as_ref()
+            .map(duration_micros)
+            .unwrap_or_default()
+            .max(1);
+        let start_us = match entry.start_offset_ns {
+            Some(offset_ns) => command_start.saturating_add((offset_ns / 1_000) as i64),
+            None => cursor,
+        };
+        cursor = start_us.saturating_add(duration_us);
+
+        let mut args = serde_json::Map::new();
+        if let Some(total) = entry.total_duration.as_ref() {
+            json_arg_i64(&mut args, "total_duration_us", duration_micros(total));
+        }
+        if let Some(improvement) = entry.potential_improvement_duration.as_ref() {
+            json_arg_i64(
+                &mut args,
+                "potential_improvement_us",
+                duration_micros(improvement),
+            );
+        }
+
+        spans.push(ProfileCompletedSpan {
+            span_id: 0,
+            parent_id: 0,
+            name: critical_path_entry_name(entry),
+            lane: ProfileLane::CriticalPath,
+            category: "critical path",
+            start_us,
+            duration_us,
+            args,
+        });
+    }
+}
+
+fn critical_path_entry_name(entry: &buck2_data::CriticalPathEntry2) -> String {
+    use buck2_data::critical_path_entry2::Entry;
+    match entry.entry.as_ref() {
+        Some(Entry::ActionExecution(action)) => action
+            .name
+            .as_ref()
+            .map(|name| {
+                format!("{} {}", name.category, name.identifier)
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "action".to_owned()),
+        Some(Entry::Analysis(_)) => "analysis".to_owned(),
+        Some(Entry::AnonAnalysis(_)) => "anon analysis".to_owned(),
+        Some(Entry::DynamicAnalysis(_)) => "dynamic analysis".to_owned(),
+        Some(Entry::Load(load)) => format!("load {}", load.package),
+        Some(Entry::Listing(listing)) => format!("listing {}", listing.package),
+        Some(Entry::TestExecution(test)) => format!("test {}", test.suite),
+        Some(Entry::TestListing(test)) => format!("test listing {}", test.suite),
+        Some(Entry::FinalMaterialization(_)) => "final materialization".to_owned(),
+        Some(Entry::ComputeCriticalPath(_)) => "compute critical path".to_owned(),
+        Some(Entry::GenericEntry(generic)) => generic.kind.clone(),
+        Some(Entry::Waiting(waiting)) => waiting
+            .category
+            .as_ref()
+            .map(|category| format!("waiting ({category})"))
+            .unwrap_or_else(|| "waiting".to_owned()),
+        Some(Entry::PageIn(page_in)) => format!("page in {}", page_in.key_type),
+        Some(Entry::EnsureTransitiveSetProjection(_)) => {
+            "ensure transitive set projection".to_owned()
+        }
+        Some(Entry::Install(_)) => "install".to_owned(),
+        None => "critical path entry".to_owned(),
     }
 }
 

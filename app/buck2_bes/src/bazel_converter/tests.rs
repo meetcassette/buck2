@@ -4682,6 +4682,55 @@ fn command_profile_includes_buck_spans_and_lanes() {
 }
 
 #[test]
+fn critical_path_spans_synthesized_on_critical_path_thread() {
+    use buck2_data::critical_path_entry2::Entry;
+    let entry = |offset_ns: u64, dur_us: i32, e: Entry| buck2_data::CriticalPathEntry2 {
+        start_offset_ns: Some(offset_ns),
+        duration: Some(prost_types::Duration {
+            seconds: 0,
+            nanos: dur_us * 1_000,
+        }),
+        entry: Some(e),
+        ..Default::default()
+    };
+    let critical_path = vec![
+        entry(
+            0,
+            100,
+            Entry::Load(buck2_data::critical_path_entry2::Load {
+                package: "//pkg".to_owned(),
+            }),
+        ),
+        entry(
+            100_000,
+            200,
+            Entry::ActionExecution(buck2_data::critical_path_entry2::ActionExecution {
+                name: Some(buck2_data::ActionName {
+                    category: "cxx_compile".to_owned(),
+                    identifier: "main.o".to_owned(),
+                }),
+                ..Default::default()
+            }),
+        ),
+    ];
+    let mut spans = Vec::new();
+    append_critical_path_spans(&mut spans, Some(1_000), &critical_path);
+
+    assert_eq!(spans.len(), 2);
+    assert!(
+        spans
+            .iter()
+            .all(|s| s.lane == ProfileLane::CriticalPath && s.category == "critical path")
+    );
+    assert_eq!(spans[0].name, "load //pkg");
+    assert_eq!(spans[0].start_us, 1_000); // command_start(1000) + offset 0ns
+    assert_eq!(spans[0].duration_us, 100);
+    assert_eq!(spans[1].name, "cxx_compile main.o");
+    assert_eq!(spans[1].start_us, 1_100); // command_start(1000) + 100_000ns/1000
+    assert_eq!(spans[1].duration_us, 200);
+}
+
+#[test]
 fn invocation_record_emits_build_finished_when_command_end_did_not() {
     let mut converter = BazelEventConverter::default();
 
