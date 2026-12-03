@@ -3430,6 +3430,153 @@ async fn a_drain_reports_a_stream_its_server_ended_unacknowledged_as_failed() {
     assert_eq!(failures(&counters), 1);
 }
 
+/// A worker for a server that refuses every connection, whose streams fail for good once they
+/// have failed for `retry_window`.
+fn worker_for_a_refusing_server(retry_window: Duration) -> WorkerState {
+    let config = BesConfig {
+        buffer_size: 3,
+        retry_backoff: Duration::from_millis(20),
+        retry_window,
+        grpc_timeout: Duration::from_secs(2),
+        ..BesConfig::default()
+    };
+    let connection = ConnectionConfig {
+        endpoint: "http://127.0.0.1:1".to_owned(),
+        headers: Vec::new(),
+        tls: BesTls::default(),
+    };
+    WorkerState::new(config, connection, Arc::new(CounterState::default()))
+}
+
+#[tokio::test]
+async fn a_drain_retries_a_send_until_the_server_comes_up() {
+    // The server's address, where nothing listens until the drain has started.
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("local addr");
+    let (mut worker, _counters) = worker_for(format!("http://{address}"));
+    let invocation_id = run_a_command(&mut worker).await;
+    let streams = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = {
+        let streams = streams.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let listener = tokio::net::TcpListener::bind(address).await.expect("bind");
+            tonic::transport::Server::builder()
+                .add_service(PublishBuildEventServer::new(BesThatAcksAtEof {
+                    fail_first_stream_at: None,
+                    streams,
+                    bazel_events: Arc::default(),
+                }))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        })
+    };
+
+    let report = worker
+        .drain(
+            DrainScope::FinishedCommands,
+            Instant::now() + Duration::from_secs(10),
+            std::future::pending(),
+        )
+        .await;
+
+    assert_eq!(
+        report.streams,
+        vec![drained(&invocation_id, StreamDrainOutcome::Acked)]
+    );
+    assert_eq!(
+        *streams.lock().unwrap(),
+        vec![(1..=COMMAND_EVENTS_WITH_FINISH as i64).collect::<Vec<_>>()]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_drain_gives_up_on_a_stream_once_it_failed_for_its_retry_window() {
+    let started = Instant::now();
+    let mut worker = worker_for_a_refusing_server(Duration::from_millis(300));
+    let invocation_id = run_a_command(&mut worker).await;
+
+    let report = worker
+        .drain(
+            DrainScope::FinishedCommands,
+            Instant::now() + Duration::from_secs(10),
+            std::future::pending(),
+        )
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(5),
+        "a stream with a 300 ms retry window was given up after {elapsed:?}"
+    );
+    assert_eq!(report.streams.len(), 1, "{:?}", report.streams);
+    assert_eq!(report.streams[0].invocation_id, invocation_id);
+    let StreamDrainOutcome::Failed { events, error } = &report.streams[0].outcome else {
+        panic!("{:?}", report.streams[0].outcome);
+    };
+    assert_eq!(*events, COMMAND_EVENTS_WITH_FINISH);
+    assert!(!error.is_empty());
+}
+
+#[tokio::test]
+async fn a_drain_retries_a_send_no_later_than_its_deadline() {
+    let mut worker = worker_for_a_refusing_server(Duration::from_secs(60));
+    let invocation_id = run_a_command(&mut worker).await;
+
+    let started = Instant::now();
+    let report = worker
+        .drain(
+            DrainScope::FinishedCommands,
+            Instant::now() + Duration::from_secs(1),
+            std::future::pending(),
+        )
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1500),
+        "a drain bounded to 1 s returned after {elapsed:?}"
+    );
+    assert_eq!(report.streams.len(), 1, "{:?}", report.streams);
+    assert_eq!(report.streams[0].invocation_id, invocation_id);
+    assert!(
+        matches!(
+            report.streams[0].outcome,
+            StreamDrainOutcome::Failed {
+                events: COMMAND_EVENTS_WITH_FINISH,
+                ..
+            }
+        ),
+        "{:?}",
+        report.streams[0].outcome
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_drain_stops_retrying_a_send() {
+    let mut worker = worker_for_a_refusing_server(Duration::from_secs(60));
+    run_a_command(&mut worker).await;
+
+    let started = Instant::now();
+    let report = worker
+        .drain(
+            DrainScope::FinishedCommands,
+            Instant::now() + Duration::from_secs(10),
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a drain cancelled after 200 ms returned after {:?}",
+        started.elapsed()
+    );
+    assert!(!report.is_complete());
+}
+
 fn client_for(endpoint: String) -> BesClient {
     let config = BesConfig {
         bes_backend: Some(endpoint.replacen("http://", "grpc://", 1)),

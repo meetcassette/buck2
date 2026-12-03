@@ -38,6 +38,8 @@ use buck2_error::ErrorTag;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use fbinit::FacebookInit;
+use futures::FutureExt;
+use futures::future::FusedFuture;
 use google_grpc_proto::google::bytestream::WriteRequest;
 use google_grpc_proto::google::bytestream::byte_stream_client::ByteStreamClient;
 use prost::Message as _;
@@ -2524,15 +2526,18 @@ impl WorkerState {
     }
 
     /// Closes the streams `scope` names, sends the rest what they hold, and waits until the
-    /// server has acknowledged every event, `deadline` passes or `cancelled` resolves. Sending
-    /// is bounded by the deadline too: a stream whose send it cuts short is reset and replayed
-    /// later, as after any failed send.
+    /// server has acknowledged every event, `deadline` passes or `cancelled` resolves. A send
+    /// that fails is tried again once the stream's backoff allows, as a queued event would, until
+    /// the stream fails for its whole retry window or the deadline passes. Sending is bounded by
+    /// the deadline too: a stream whose send it cuts short is reset and replayed later, as after
+    /// any failed send.
     async fn drain(
         &mut self,
         scope: DrainScope,
         deadline: Instant,
         cancelled: impl Future<Output = ()>,
     ) -> DrainReport {
+        let mut cancelled = std::pin::pin!(cancelled.fuse());
         let mut report = DrainReport::default();
         if scope == DrainScope::Shutdown {
             self.finish_interrupted_streams();
@@ -2563,57 +2568,57 @@ impl WorkerState {
             }
         }
 
-        let tokio_deadline = tokio::time::Instant::from_std(deadline);
         for (invocation_id, event_time) in to_close {
-            let sent = tokio::time::timeout_at(
-                tokio_deadline,
-                self.half_close_stream(&invocation_id, event_time),
-            )
-            .await;
-            match sent {
-                Ok(Ok(Some(closing))) => self.closing.push(closing),
-                Ok(Ok(None)) => {}
-                Ok(Err(status)) => self.drain_send_failed(&invocation_id, status, &mut report),
-                Err(_) => self.drain_send_failed(
+            let sent = self
+                .drain_send(
                     &invocation_id,
-                    Status::deadline_exceeded("the drain's deadline passed while sending"),
-                    &mut report,
-                ),
+                    DrainSend::Close(event_time),
+                    deadline,
+                    cancelled.as_mut(),
+                )
+                .await;
+            if let Err(failed) = sent {
+                report.streams.push(failed);
             }
         }
         let mut ack_targets = BuckMutMap::default();
         for invocation_id in open {
-            match tokio::time::timeout_at(tokio_deadline, self.flush_stream(&invocation_id)).await {
-                Ok(Ok(())) => {
+            let sent = self
+                .drain_send(
+                    &invocation_id,
+                    DrainSend::Flush,
+                    deadline,
+                    cancelled.as_mut(),
+                )
+                .await;
+            match sent {
+                Ok(()) => {
                     let sent = self.streams[&invocation_id].next_sequence_number - 1;
                     ack_targets.insert(invocation_id, sent);
                 }
-                Ok(Err(status)) => self.drain_send_failed(&invocation_id, status, &mut report),
-                Err(_) => self.drain_send_failed(
-                    &invocation_id,
-                    Status::deadline_exceeded("the drain's deadline passed while sending"),
-                    &mut report,
-                ),
+                Err(failed) => report.streams.push(failed),
             }
         }
 
-        let waited = async {
-            while Instant::now() < deadline && !self.closing.iter().all(ClosingStream::ended) {
-                tokio::time::sleep(COMMAND_END_CLOSE_POLL_INTERVAL).await;
+        if !cancelled.is_terminated() {
+            let waited = async {
+                while Instant::now() < deadline && !self.closing.iter().all(ClosingStream::ended) {
+                    tokio::time::sleep(COMMAND_END_CLOSE_POLL_INTERVAL).await;
+                }
+                for (invocation_id, sequence_number) in &ack_targets {
+                    drop(
+                        self.wait_for_acks(
+                            &BuckMutMap::from_iter([(invocation_id.clone(), *sequence_number)]),
+                            deadline,
+                        )
+                        .await,
+                    );
+                }
+            };
+            tokio::select! {
+                () = waited => {}
+                () = cancelled => {}
             }
-            for (invocation_id, sequence_number) in &ack_targets {
-                drop(
-                    self.wait_for_acks(
-                        &BuckMutMap::from_iter([(invocation_id.clone(), *sequence_number)]),
-                        deadline,
-                    )
-                    .await,
-                );
-            }
-        };
-        tokio::select! {
-            () = waited => {}
-            () = cancelled => {}
         }
 
         report.streams.extend(self.reap_closing_streams().await);
@@ -2654,19 +2659,67 @@ impl WorkerState {
         report
     }
 
-    fn drain_send_failed(&mut self, invocation_id: &str, status: Status, report: &mut DrainReport) {
-        let events = self
-            .streams
-            .get(invocation_id)
-            .map_or(0, StreamState::unacked_events);
-        self.stream_failed(invocation_id, &status);
-        report.streams.push(StreamDrain {
-            invocation_id: invocation_id.to_owned(),
-            outcome: StreamDrainOutcome::Failed {
-                events,
-                error: status.to_string(),
-            },
-        });
+    /// Sends a stream what it holds for a drain, and for `DrainSend::Close` closes it, leaving
+    /// it among `closing`. A failed send is tried again once the stream's backoff allows, until
+    /// the stream is abandoned, the next try would start past `deadline`, or `cancelled`
+    /// resolves; the last failure is the error.
+    async fn drain_send(
+        &mut self,
+        invocation_id: &str,
+        send: DrainSend,
+        deadline: Instant,
+        mut cancelled: std::pin::Pin<&mut impl FusedFuture<Output = ()>>,
+    ) -> Result<(), StreamDrain> {
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        loop {
+            let sent = match send {
+                DrainSend::Close(event_time) => tokio::time::timeout_at(
+                    tokio_deadline,
+                    self.half_close_stream(invocation_id, event_time),
+                )
+                .await
+                .map(|closed| {
+                    closed.map(|closing| {
+                        self.closing.extend(closing);
+                    })
+                }),
+                DrainSend::Flush => {
+                    tokio::time::timeout_at(tokio_deadline, self.flush_stream(invocation_id)).await
+                }
+            };
+            let status = match sent {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(status)) => status,
+                Err(_) => Status::deadline_exceeded("the drain's deadline passed while sending"),
+            };
+            let events = self
+                .streams
+                .get(invocation_id)
+                .map_or(0, StreamState::unacked_events);
+            self.stream_failed(invocation_id, &status);
+            let failed = StreamDrain {
+                invocation_id: invocation_id.to_owned(),
+                outcome: StreamDrainOutcome::Failed {
+                    events,
+                    error: status.to_string(),
+                },
+            };
+            let Some(wait) = self
+                .streams
+                .get(invocation_id)
+                .filter(|stream| !stream.abandoned)
+                .map(|stream| stream.backoff_remaining(Instant::now()).unwrap_or_default())
+            else {
+                return Err(failed);
+            };
+            if cancelled.is_terminated() || Instant::now() + wait >= deadline {
+                return Err(failed);
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = cancelled.as_mut() => return Err(failed),
+            }
+        }
     }
 
     async fn wait_for_acks(
@@ -2746,6 +2799,16 @@ impl WorkerState {
             }
         }
     }
+}
+
+/// What a drain sends a stream.
+#[derive(Clone, Copy)]
+enum DrainSend {
+    /// Everything it holds, then its finish, and half-closes it. The finish is stamped with
+    /// this time, or the time it is sent.
+    Close(Option<Timestamp>),
+    /// Everything it holds, leaving it open.
+    Flush,
 }
 
 struct StreamState {
