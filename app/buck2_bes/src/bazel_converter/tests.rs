@@ -82,7 +82,257 @@ fn decode_profile_from_logs(logs: &bep::BuildToolLogs) -> serde_json::Value {
         .read_to_string(&mut profile)
         .expect("valid gzip profile");
     assert!(profile.contains("\"traceEvents\":[\n"));
-    serde_json::from_str(&profile).expect("valid profile json")
+    let profile = serde_json::from_str(&profile).expect("valid profile json");
+    assert_profile_tracks_nest(&profile);
+    profile
+}
+
+/// Perfetto's rule for complete events: on one thread a slice may not outlive the slice it
+/// starts in. Also checks that every thread has exactly one name.
+fn assert_profile_tracks_nest(profile: &serde_json::Value) {
+    let events = profile["traceEvents"].as_array().expect("trace events");
+    let mut names: BTreeMap<(i64, i64), Vec<String>> = BTreeMap::new();
+    let mut slices: BTreeMap<(i64, i64), Vec<(i64, i64, String)>> = BTreeMap::new();
+    for event in events {
+        let Some(tid) = event["tid"].as_i64() else {
+            continue;
+        };
+        let key = (event["pid"].as_i64().expect("pid"), tid);
+        let name = |value: &serde_json::Value| value.as_str().expect("name").to_owned();
+        if event["ph"] == "M" && event["name"] == "thread_name" {
+            names
+                .entry(key)
+                .or_default()
+                .push(name(&event["args"]["name"]));
+        } else if event["ph"] == "X" {
+            let ts = event["ts"].as_i64().expect("ts");
+            let end = ts + event["dur"].as_i64().expect("dur");
+            slices
+                .entry(key)
+                .or_default()
+                .push((ts, end, name(&event["name"])));
+        }
+    }
+    for (key, names) in &names {
+        assert_eq!(names.len(), 1, "thread {key:?} is named {names:?}");
+    }
+    for (key, slices) in &mut slices {
+        assert!(names.contains_key(key), "thread {key:?} has no name");
+        slices.sort_by_key(|(ts, end, _)| (*ts, -*end));
+        let mut open: Vec<&(i64, i64, String)> = Vec::new();
+        for slice in slices.iter() {
+            while open.last().is_some_and(|top| top.1 <= slice.0) {
+                open.pop();
+            }
+            if let Some(top) = open.last() {
+                assert!(
+                    slice.1 <= top.1,
+                    "on thread {key:?} {slice:?} starts inside {top:?} and outlives it"
+                );
+            }
+            open.push(slice);
+        }
+    }
+}
+
+fn profile_span(
+    span_id: u64,
+    parent_id: u64,
+    name: &str,
+    lane: ProfileLane,
+    start_us: i64,
+    duration_us: i64,
+) -> ProfileCompletedSpan {
+    ProfileCompletedSpan {
+        span_id,
+        parent_id,
+        name: name.to_owned(),
+        lane,
+        category: "x",
+        start_us,
+        duration_us,
+        args: serde_json::Map::new(),
+    }
+}
+
+fn profile_of(builder: &CommandProfileBuilder) -> serde_json::Value {
+    let profile = builder.profile_json(None).expect("profile json");
+    let profile = serde_json::from_str(&profile).expect("valid profile json");
+    assert_profile_tracks_nest(&profile);
+    profile
+}
+
+fn profile_tid(profile: &serde_json::Value, name: &str) -> i64 {
+    profile["traceEvents"]
+        .as_array()
+        .expect("trace events")
+        .iter()
+        .find(|event| event["ph"] == "X" && event["name"] == name)
+        .unwrap_or_else(|| panic!("missing slice {name}"))["tid"]
+        .as_i64()
+        .expect("tid")
+}
+
+fn profile_thread_names(profile: &serde_json::Value) -> Vec<String> {
+    profile["traceEvents"]
+        .as_array()
+        .expect("trace events")
+        .iter()
+        .filter(|event| event["ph"] == "M" && event["name"] == "thread_name")
+        .map(|event| event["args"]["name"].as_str().expect("name").to_owned())
+        .collect()
+}
+
+#[test]
+fn profile_lanes_with_over_a_thousand_concurrent_spans_keep_their_own_threads() {
+    let mut builder = CommandProfileBuilder {
+        command_started_at_us: Some(0),
+        ..Default::default()
+    };
+    let lanes = [
+        ProfileLane::Actions,
+        ProfileLane::ActionStages,
+        ProfileLane::Materialization,
+        ProfileLane::Cache,
+    ];
+    let mut span_id = 0;
+    for i in 0..1_100 {
+        for lane in lanes {
+            span_id += 1;
+            // Staggered ends, so a slice on a thread shared between lanes would spill.
+            let name = format!("{} {i}", lane.label());
+            builder.completed_spans.push(profile_span(
+                span_id,
+                0,
+                &name,
+                lane,
+                i,
+                1_000_000 + span_id as i64,
+            ));
+        }
+    }
+    let profile = profile_of(&builder);
+
+    let names = profile_thread_names(&profile);
+    for lane in lanes {
+        let prefix = format!("{} ", lane.label());
+        let rows = names
+            .iter()
+            .filter(|name| {
+                name.strip_prefix(&prefix)
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+            .count();
+        assert_eq!(rows, 1_100, "{prefix}");
+    }
+    let sorted = profile["traceEvents"]
+        .as_array()
+        .expect("trace events")
+        .iter()
+        .filter(|event| event["name"] == "thread_sort_index")
+        .count();
+    assert_eq!(sorted, names.len());
+    // Lanes stay grouped for viewers that order threads by tid.
+    assert!(
+        profile_tid(&profile, "Buck2 actions 1099")
+            < profile_tid(&profile, "Buck2 action stages 0")
+    );
+    assert!(
+        profile_tid(&profile, "Buck2 materialization 1099")
+            < profile_tid(&profile, "Buck2 cache and remote 0")
+    );
+}
+
+#[test]
+fn profile_child_leaves_its_parents_thread_when_it_does_not_nest() {
+    let mut builder = CommandProfileBuilder {
+        command_started_at_us: Some(0),
+        ..Default::default()
+    };
+    let stage = ProfileLane::ActionStages;
+    builder.completed_spans = vec![
+        profile_span(1, 0, "action", ProfileLane::Actions, 0, 10_000),
+        profile_span(2, 1, "request a", stage, 1_000, 2_000),
+        // Starts while its sibling is still running.
+        profile_span(3, 1, "request b", stage, 2_000, 2_000),
+        profile_span(4, 3, "request b retry", stage, 2_500, 500),
+        // A worker-clock phase that starts just before the client's request ends.
+        profile_span(5, 1, "RE execution", stage, 2_900, 3_000),
+        profile_span(6, 1, "request c", stage, 6_000, 1_000),
+        // Skewed past the end of the action.
+        profile_span(7, 1, "late download", stage, 9_500, 1_000),
+    ];
+    let profile = profile_of(&builder);
+
+    let action = profile_tid(&profile, "action");
+    assert_eq!(profile_tid(&profile, "request a"), action);
+    assert_eq!(profile_tid(&profile, "request c"), action);
+    let request_b = profile_tid(&profile, "request b");
+    let execute = profile_tid(&profile, "RE execution");
+    assert_ne!(request_b, action);
+    assert_eq!(profile_tid(&profile, "request b retry"), request_b);
+    assert_ne!(execute, action);
+    assert_ne!(execute, request_b);
+    assert_ne!(profile_tid(&profile, "late download"), action);
+    let names = profile_thread_names(&profile);
+    assert!(names.contains(&"Buck2 actions".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&"Buck2 action stages 1".to_owned()),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn profile_critical_path_is_one_thread_with_a_zero_duration_entry() {
+    let entry = |offset_ns: u64, nanos: i32| buck2_data::CriticalPathEntry2 {
+        start_offset_ns: Some(offset_ns),
+        duration: Some(prost_types::Duration { seconds: 0, nanos }),
+        ..Default::default()
+    };
+    let mut builder = CommandProfileBuilder {
+        command_started_at_us: Some(0),
+        ..Default::default()
+    };
+    builder.completed_spans = vec![profile_span(1, 0, "action", ProfileLane::Actions, 0, 100)];
+    builder.critical_path = vec![
+        entry(0, 5_000),
+        entry(5_000, 0),
+        entry(5_200, 300),
+        entry(5_500, 10_000),
+        entry(40_000, 2_000),
+    ];
+    let profile = profile_of(&builder);
+
+    let names = profile_thread_names(&profile);
+    let critical = names
+        .iter()
+        .filter(|name| name.starts_with("Critical Path"))
+        .collect::<Vec<_>>();
+    assert_eq!(critical, vec!["Critical Path"]);
+    let slices = profile["traceEvents"]
+        .as_array()
+        .expect("trace events")
+        .iter()
+        .filter(|event| event["cat"] == "critical path component")
+        .map(|event| {
+            (
+                event["tid"].as_i64().expect("tid"),
+                event["ts"].as_i64().expect("ts"),
+                event["dur"].as_i64().expect("dur"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let tid = slices[0].0;
+    assert_eq!(
+        slices,
+        vec![
+            (tid, 0, 5),
+            (tid, 5, 1),
+            (tid, 6, 1),
+            (tid, 7, 10),
+            (tid, 40, 2)
+        ]
+    );
 }
 
 fn progress_payload(events: &[bep::BuildEvent]) -> &bep::Progress {
