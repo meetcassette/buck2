@@ -66,34 +66,34 @@ pub fn get_console_with_root(
     command_name: &str,
     config: SuperConsoleConfig,
     health_check_display_reports_receiver: Option<Receiver<Vec<DisplayReport>>>,
+    results_link: Option<String>,
 ) -> (Box<dyn EventSubscriber>, bool) {
+    let simple = |mut console: SimpleConsole<NoopEventObserverExtra>| {
+        console.set_results_link(results_link.clone());
+        Ok((Box::new(console) as Box<dyn EventSubscriber>, false))
+    };
+    let superconsole = |mut console: StatefulSuperConsole| {
+        console.set_results_link(results_link.clone());
+        (Box::new(console) as Box<dyn EventSubscriber>, true)
+    };
     let result: buck2_error::Result<(Box<dyn EventSubscriber>, bool)> = match console_type {
-        ConsoleType::Simple => Ok((
-            Box::new(SimpleConsole::<NoopEventObserverExtra>::autodetect(
-                trace_id.dupe(),
-                verbosity,
-                expect_spans,
-                health_check_display_reports_receiver,
-            )),
-            false,
+        ConsoleType::Simple => simple(SimpleConsole::<NoopEventObserverExtra>::autodetect(
+            trace_id.dupe(),
+            verbosity,
+            expect_spans,
+            health_check_display_reports_receiver,
         )),
-        ConsoleType::SimpleNoTty => Ok((
-            Box::new(SimpleConsole::<NoopEventObserverExtra>::without_tty(
-                trace_id.dupe(),
-                verbosity,
-                expect_spans,
-                health_check_display_reports_receiver,
-            )),
-            false,
+        ConsoleType::SimpleNoTty => simple(SimpleConsole::<NoopEventObserverExtra>::without_tty(
+            trace_id.dupe(),
+            verbosity,
+            expect_spans,
+            health_check_display_reports_receiver,
         )),
-        ConsoleType::SimpleTty => Ok((
-            Box::new(SimpleConsole::<NoopEventObserverExtra>::with_tty(
-                trace_id.dupe(),
-                verbosity,
-                expect_spans,
-                health_check_display_reports_receiver,
-            )),
-            false,
+        ConsoleType::SimpleTty => simple(SimpleConsole::<NoopEventObserverExtra>::with_tty(
+            trace_id.dupe(),
+            verbosity,
+            expect_spans,
+            health_check_display_reports_receiver,
         )),
         ConsoleType::Super => StatefulSuperConsole::new_with_root_forced(
             trace_id.dupe(),
@@ -105,7 +105,7 @@ pub fn get_console_with_root(
             config,
             health_check_display_reports_receiver,
         )
-        .map(|c| (Box::new(c) as Box<dyn EventSubscriber>, true)),
+        .map(superconsole),
         ConsoleType::Auto => match StatefulSuperConsole::console_builder().build() {
             Ok(Some(sc)) => StatefulSuperConsole::new(
                 command_name,
@@ -117,15 +117,12 @@ pub fn get_console_with_root(
                 config,
                 health_check_display_reports_receiver,
             )
-            .map(|c| (Box::new(c) as Box<dyn EventSubscriber>, true)),
-            _ => Ok((
-                Box::new(SimpleConsole::<NoopEventObserverExtra>::autodetect(
-                    trace_id.dupe(),
-                    verbosity,
-                    expect_spans,
-                    health_check_display_reports_receiver,
-                )),
-                false,
+            .map(superconsole),
+            _ => simple(SimpleConsole::<NoopEventObserverExtra>::autodetect(
+                trace_id.dupe(),
+                verbosity,
+                expect_spans,
+                health_check_display_reports_receiver,
             )),
         },
         ConsoleType::None => Ok((Box::new(ErrorConsole), false)),

@@ -35,3 +35,21 @@ pub struct EventForwarding {
     #[setting(internal_default = false, oss_default = false, overridable_in())]
     always: Option<bool>,
 }
+
+impl EventForwarding {
+    /// Whether the daemon starts the helper for a command whose client metadata is
+    /// `client_metadata`, as key and value pairs in the order the client sends them: event
+    /// forwarding is on, a helper is named, and `always` is set or the command has a non-blank
+    /// value for one of the trigger keys. For a key with several entries, the last one counts.
+    pub fn starts_helper(&self, client_metadata: &[(&str, &str)]) -> bool {
+        self.enabled()
+            && self.helper().is_some_and(|helper| !helper.is_empty())
+            && (self.always()
+                || self.trigger_client_metadata().iter().any(|trigger| {
+                    client_metadata
+                        .iter()
+                        .rfind(|(key, _)| key == trigger)
+                        .is_some_and(|(_, value)| !value.trim().is_empty())
+                }))
+    }
+}

@@ -90,22 +90,15 @@ impl EventForwarder {
 impl CommandLifecycleObserver for EventForwarder {
     fn command_started(&self, command: &StartedCommand<'_>) -> Option<Box<dyn CommandObserver>> {
         let settings = command.event_forwarding_settings;
-        if !settings.enabled() {
+        let client_metadata: Vec<_> = command
+            .client_metadata
+            .iter()
+            .map(|metadata| (metadata.key.as_str(), metadata.value.as_str()))
+            .collect();
+        if !settings.starts_helper(&client_metadata) {
             return None;
         }
-        // For a key with several entries, the last one wins.
-        let triggered = settings.always()
-            || settings.trigger_client_metadata().iter().any(|key| {
-                command
-                    .client_metadata
-                    .iter()
-                    .rfind(|metadata| metadata.key == *key)
-                    .is_some_and(|metadata| !metadata.value.trim().is_empty())
-            });
-        if !triggered {
-            return None;
-        }
-        let helper = settings.helper().filter(|helper| !helper.is_empty())?;
+        let helper = settings.helper()?;
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let slot = RunSlot::take(&self.0, command.trace_id)?;
         let working_dir = command.project_root.root().as_abs_path().to_owned();

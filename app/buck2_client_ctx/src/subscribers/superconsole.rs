@@ -783,6 +783,15 @@ impl StatefulSuperConsole {
         lines
     }
 
+    /// Prints `link`, where the command's results are published, as the command starts and as
+    /// it ends.
+    pub(crate) fn set_results_link(&mut self, link: Option<String>) {
+        match self {
+            Self::Running(c) => c.state.simple_console.set_results_link(link),
+            Self::Finalized(c) => c.set_results_link(link),
+        }
+    }
+
     async fn handle_event(&mut self, ev: &Arc<BuckEvent>) -> buck2_error::Result<()> {
         match self {
             Self::Running(c) => c.handle_event(ev).await,
@@ -906,11 +915,29 @@ impl StatefulSuperConsoleImpl {
         Ok(())
     }
 
+    /// Emits `line` above the canvas, when there is one.
+    fn emit_line(&mut self, line: Option<String>) {
+        if let Some(line) = line {
+            self.canvas.emit(Lines(vec![Line::sanitized(&line)]));
+        }
+    }
+
     async fn handle_inner_event(&mut self, event: &BuckEvent) -> buck2_error::Result<()> {
         match unpack_event(event)? {
-            buck2_event_observer::unpack_event::UnpackedBuckEvent::SpanStart(_, _, _) => Ok(()),
+            buck2_event_observer::unpack_event::UnpackedBuckEvent::SpanStart(_, _, data) => {
+                if let buck2_data::span_start_event::Data::Command(command) = data {
+                    let line = self.state.simple_console.results_line_at_start(command);
+                    self.emit_line(line);
+                }
+                Ok(())
+            }
             buck2_event_observer::unpack_event::UnpackedBuckEvent::SpanEnd(_, _, data) => {
                 match data {
+                    buck2_data::span_end_event::Data::Command(_) => {
+                        let line = self.state.simple_console.results_line_at_end();
+                        self.emit_line(line);
+                        Ok(())
+                    }
                     buck2_data::span_end_event::Data::ActionExecution(action) => {
                         self.handle_action_execution_end(action).await
                     }
@@ -2225,6 +2252,104 @@ mod tests {
         };
 
         assert_frame_contains(&frame, "some stderr output");
+        Ok(())
+    }
+
+    /// What the superconsole shows of a command that starts and ends, with `results_link` and
+    /// starting as `start`: the frame after the start, and the one after the end.
+    async fn frames_of_a_command(
+        results_link: Option<&str>,
+        start: buck2_data::command_start::Data,
+    ) -> buck2_error::Result<(Vec<u8>, Vec<u8>)> {
+        let trace_id = TraceId::new();
+        let now = SystemTime::now();
+        let tick = Tick::now();
+        let mut console = StatefulSuperConsole::new(
+            "build",
+            trace_id.dupe(),
+            ConsoleCanvas::Terminal(test_console()),
+            Verbosity::default(),
+            true,
+            Timekeeper::new(
+                Box::new(RealtimeClock),
+                EventTimestamp(SystemTime::now().into()),
+            ),
+            Default::default(),
+            None,
+        )?;
+        console.set_results_link(results_link.map(str::to_owned));
+        let frame = async |console: &mut StatefulSuperConsole| {
+            console.tick(&tick).await?;
+            match console {
+                StatefulSuperConsole::Running(c) => c
+                    .canvas
+                    .testing_terminal()
+                    .test_output_mut()
+                    .frames
+                    .pop()
+                    .internal_error("No frame was emitted"),
+                StatefulSuperConsole::Finalized(_) => panic!("Console was downgraded"),
+            }
+        };
+
+        let command = SpanId::next();
+        console
+            .handle_event(&Arc::new(BuckEvent::new(
+                now,
+                trace_id.dupe(),
+                Some(command),
+                None,
+                buck2_data::buck_event::Data::SpanStart(SpanStartEvent {
+                    data: Some(
+                        buck2_data::CommandStart {
+                            data: Some(start),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ),
+                }),
+            )))
+            .await?;
+        let started = frame(&mut console).await?;
+        console
+            .handle_event(&Arc::new(BuckEvent::new(
+                now,
+                trace_id.dupe(),
+                Some(command),
+                None,
+                buck2_data::buck_event::Data::SpanEnd(SpanEndEvent {
+                    data: Some(buck2_data::CommandEnd::default().into()),
+                    stats: None,
+                    duration: None,
+                }),
+            )))
+            .await?;
+        let ended = frame(&mut console).await?;
+        Ok((started, ended))
+    }
+
+    #[tokio::test]
+    async fn test_results_link_shown_as_the_command_starts_and_ends() -> buck2_error::Result<()> {
+        let link = "http://reapi:8081/invocations/00000000-0000-4000-8000-000000000123";
+        let line = format!("Streaming build results to: {link}");
+        let (started, ended) =
+            frames_of_a_command(Some(link), buck2_data::BuildCommandStart {}.into()).await?;
+        assert_frame_contains(&started, &line);
+        assert_frame_contains(&ended, &line);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_results_link_not_shown_for_a_command_not_published() -> buck2_error::Result<()> {
+        let link = "http://reapi:8081/invocations/00000000-0000-4000-8000-000000000123";
+        let frames = frames_of_a_command(Some(link), buck2_data::LspCommandStart {}.into()).await?;
+        for frame in <[_; 2]>::from(frames) {
+            assert!(
+                !String::from_utf8_lossy(&frame).contains(link),
+                "{}",
+                String::from_utf8_lossy(&frame)
+            );
+        }
         Ok(())
     }
 }

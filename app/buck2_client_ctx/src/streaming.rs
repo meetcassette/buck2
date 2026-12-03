@@ -46,6 +46,7 @@ use crate::events_ctx::EventsCtx;
 use crate::exit_result::ExitResult;
 use crate::path_arg::PathArg;
 use crate::restarter::RestartState;
+use crate::results_link::results_link;
 use crate::signal_handler::with_simple_sigint_handler;
 use crate::subscribers::build_graph_stats::BuildGraphStats;
 use crate::subscribers::build_id_writer::BuildIdWriter;
@@ -111,6 +112,7 @@ fn update_events_ctx<T: StreamingCommand>(
         T::COMMAND_NAME,
         console_opts.superconsole_config(),
         health_check_display_reports_receiver,
+        results_link(ctx),
     );
     subscribers.push(console_subscriber);
     events_ctx.used_superconsole = used_superconsole;

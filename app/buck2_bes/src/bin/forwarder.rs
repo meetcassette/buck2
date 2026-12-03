@@ -410,7 +410,7 @@ fn client_for(
                 .map(|k| (k.to_ascii_uppercase(), v.clone()))
         }));
     summary.bes = bes.bes_backend.clone().unwrap_or_default();
-    summary.results_url = results_url.map(|url| format!("{url}{}", summary.trace_id));
+    summary.results_url = results_url.and_then(|url| results_link(&url, &summary.trace_id));
     let filter = EventFilter {
         upload_successful_action_events: bes.upload_successful_action_events,
         preserve_bazel_logs: bes.event_format == BesEventFormat::Bazel,
@@ -550,6 +550,21 @@ fn run(summary: &mut Summary, paths: &Paths) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `results_url` with the trace ID in place of `%s`, or appended after a `/` or `=`, or after a
+/// `/` it adds: the link the client prints, from `buck2_client_ctx::results_link::join`.
+fn results_link(results_url: &str, trace_id: &str) -> Option<String> {
+    let results_url = results_url.trim();
+    if results_url.is_empty() {
+        None
+    } else if results_url.contains("%s") {
+        Some(results_url.replace("%s", trace_id))
+    } else if results_url.ends_with('/') || results_url.ends_with('=') {
+        Some(format!("{results_url}{trace_id}"))
+    } else {
+        Some(format!("{results_url}/{trace_id}"))
+    }
 }
 
 fn sanitize(s: &str) -> String {

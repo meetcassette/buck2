@@ -200,6 +200,45 @@ pub struct SimpleConsole<E> {
     health_check_reports_receiver: Option<Receiver<Vec<DisplayReport>>>,
     health_warning_backoff: HealthWarningBackoff,
     pub(crate) output_limit: ConsoleOutputLimit,
+    results_link: ResultsLink,
+}
+
+/// The link to where a command's results are published, printed as the command starts and again
+/// as it ends, so that it is near the top and the bottom of its output.
+#[derive(Default)]
+struct ResultsLink {
+    /// `None` once printed at the end, and for a command whose events are not published.
+    link: Option<String>,
+    printed_at_start: bool,
+}
+
+impl ResultsLink {
+    fn line(link: &str) -> String {
+        format!("Streaming build results to: {link}")
+    }
+
+    /// The line to print as the command `command` starts, once.
+    fn at_start(&mut self, command: &buck2_data::CommandStart) -> Option<String> {
+        use buck2_data::command_start::Data;
+
+        // The event forwarding helper publishes none of these; see `buck2_bes::filter`.
+        if matches!(
+            command.data,
+            Some(Data::Lsp(..) | Data::Starlark(..) | Data::StarlarkDebugAttach(..))
+        ) {
+            self.link = None;
+        }
+        if self.printed_at_start {
+            return None;
+        }
+        self.printed_at_start = true;
+        self.link.as_deref().map(Self::line)
+    }
+
+    /// The line to print as the command ends, once.
+    fn at_end(&mut self) -> Option<String> {
+        self.link.take().as_deref().map(Self::line)
+    }
 }
 
 impl<E> SimpleConsole<E>
@@ -225,6 +264,7 @@ where
             health_check_reports_receiver,
             health_warning_backoff: HealthWarningBackoff::new(now),
             output_limit: ConsoleOutputLimit::new(),
+            results_link: ResultsLink::default(),
         }
     }
 
@@ -247,6 +287,7 @@ where
             health_check_reports_receiver,
             health_warning_backoff: HealthWarningBackoff::new(now),
             output_limit: ConsoleOutputLimit::new(),
+            results_link: ResultsLink::default(),
         }
     }
 
@@ -275,6 +316,23 @@ where
 
     pub(crate) fn observer(&self) -> &EventObserver<E> {
         &self.observer
+    }
+
+    /// Prints `link`, where the command's results are published, as the command starts and as
+    /// it ends.
+    pub(crate) fn set_results_link(&mut self, link: Option<String>) {
+        self.results_link.link = link;
+    }
+
+    pub(crate) fn results_line_at_start(
+        &mut self,
+        command: &buck2_data::CommandStart,
+    ) -> Option<String> {
+        self.results_link.at_start(command)
+    }
+
+    pub(crate) fn results_line_at_end(&mut self) -> Option<String> {
+        self.results_link.at_end()
     }
 
     pub(crate) async fn update_event_observer(
@@ -488,7 +546,7 @@ where
 
     async fn handle_command_start(
         &mut self,
-        _command: &buck2_data::CommandStart,
+        command: &buck2_data::CommandStart,
         event: &BuckEvent,
     ) -> buck2_error::Result<()> {
         if cfg!(fbcode_build) {
@@ -498,6 +556,9 @@ where
             )?;
         } else {
             echo!("Build ID: {}", event.trace_id()?)?;
+        }
+        if let Some(line) = self.results_line_at_start(command) {
+            echo!("{}", line)?;
         }
         self.notify_printed();
         Ok(())
@@ -541,6 +602,10 @@ where
 
         if let Some(test_session) = &self.observer().session_info().test_session {
             echo!("Test session: {}", test_session.info)?;
+        }
+
+        if let Some(line) = self.results_line_at_end() {
+            echo!("{}", line)?;
         }
 
         Ok(())

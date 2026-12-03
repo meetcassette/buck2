@@ -38,6 +38,7 @@ pub mod output_destination_arg;
 pub mod path_arg;
 pub mod query_args;
 pub mod restarter;
+pub mod results_link;
 pub mod signal_handler;
 pub mod startup_deadline;
 pub mod stdio;
