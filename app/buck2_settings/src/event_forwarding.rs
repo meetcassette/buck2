@@ -20,7 +20,8 @@ pub struct EventForwarding {
     // Enforcement control: nothing local may turn it on.
     #[setting(internal_default = false, oss_default = false, overridable_in())]
     enabled: Option<bool>,
-    /// The helper program: an absolute path, or a path relative to the project root.
+    /// The helper program: an absolute path, or a path relative to the project root. A bare name
+    /// that names no file in the project root is looked up on the daemon's `PATH`.
     // Enforcement control: nothing local may point it at another program.
     #[setting(overridable_in())]
     helper: Option<String>,

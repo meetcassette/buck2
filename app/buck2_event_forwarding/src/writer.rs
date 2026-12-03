@@ -12,7 +12,12 @@
 //! command's event log to it, off the command's path.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::io;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -20,6 +25,7 @@ use std::time::Duration;
 
 use buck2_cli_proto::CommandResult;
 use buck2_events::BuckEvent;
+use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_hash::BuckMutSet;
 use buck2_server::command_observer::CommandLifecycleObserver;
@@ -61,15 +67,21 @@ pub(crate) struct EventForwarder(Arc<Shared>);
 
 struct Shared {
     launcher: Box<dyn LaunchHelper>,
+    /// Where a bare helper name that names no file in the project root is looked up: the
+    /// daemon's `PATH`.
+    search_path: Option<OsString>,
     /// The trace IDs of the runs that have a helper. Commands can share a trace ID, but each
     /// trace gets at most one helper at a time.
     runs: Mutex<BuckMutSet<TraceId>>,
 }
 
 impl EventForwarder {
-    pub(crate) fn new(launcher: Box<dyn LaunchHelper>) -> Self {
+    /// `search_path` is where a bare helper name that names no file in the project root is
+    /// looked up, as `PATH` lists directories.
+    pub(crate) fn new(launcher: Box<dyn LaunchHelper>, search_path: Option<OsString>) -> Self {
         Self(Arc::new(Shared {
             launcher,
+            search_path,
             runs: Mutex::new(BuckMutSet::default()),
         }))
     }
@@ -98,7 +110,7 @@ impl CommandLifecycleObserver for EventForwarder {
         let slot = RunSlot::take(&self.0, command.trace_id)?;
         let working_dir = command.project_root.root().as_abs_path().to_owned();
         let run = Run {
-            program: working_dir.join(helper),
+            helper: helper.to_owned(),
             working_dir,
             header: encode::header(command),
         };
@@ -143,7 +155,8 @@ impl Drop for RunSlot {
 
 /// What a command's forwarder needs to start its helper.
 struct Run {
-    program: AbsPathBuf,
+    /// The `helper` setting.
+    helper: String,
     working_dir: AbsPathBuf,
     /// The event log's header, written first.
     header: Vec<u8>,
@@ -291,25 +304,78 @@ fn take(
 async fn launch(shared: &Arc<Shared>, run: &Run) -> Option<Helper> {
     let launched = {
         let shared = shared.dupe();
-        let (program, working_dir) = (run.program.clone(), run.working_dir.clone());
-        tokio::task::spawn_blocking(move || shared.launcher.launch(&program, &working_dir)).await
+        let (helper, working_dir) = (run.helper.clone(), run.working_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            let program = helper_program(&helper, &working_dir, shared.search_path.as_deref());
+            let launched = shared.launcher.launch(&program, &working_dir);
+            (program, launched)
+        })
+        .await
     };
     match launched {
-        Ok(Ok(helper)) => Some(helper),
-        Ok(Err(error)) => {
+        Ok((_, Ok(helper))) => Some(helper),
+        Ok((program, Err(error))) => {
             tracing::warn!(
                 "Cannot start the event forwarding helper `{}`: {error}",
-                run.program.display()
+                program.display()
             );
             None
         }
         Err(error) => {
             tracing::debug!(
                 "Starting the event forwarding helper `{}` did not finish: {error}",
-                run.program.display()
+                run.helper
             );
             None
         }
+    }
+}
+
+/// The program the `helper` setting names: a path resolved against the project root, or for a
+/// bare name that names no file in the project root, the first executable file of that name in
+/// the absolute directories of `search_path`. A bare name found in neither place resolves
+/// against the project root, where it then fails to start. Looking at files can block.
+fn helper_program(helper: &str, project_root: &AbsPath, search_path: Option<&OsStr>) -> AbsPathBuf {
+    let in_project = project_root.join(helper);
+    let mut components = Path::new(helper).components();
+    let bare = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    if !bare || in_project.as_path().is_file() {
+        return in_project;
+    }
+    search_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| program_files(&dir, helper))
+        .find(|file| is_executable(file))
+        .and_then(|file| AbsPathBuf::new(file).ok())
+        .unwrap_or(in_project)
+}
+
+/// The files a program named `name` in `dir` may be.
+fn program_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut files = vec![dir.join(name)];
+    if cfg!(windows) && Path::new(name).extension().is_none() {
+        files.push(dir.join(format!("{name}.exe")));
+    }
+    files
+}
+
+fn is_executable(file: &Path) -> bool {
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
     }
 }
 
@@ -666,13 +732,17 @@ mod tests {
         }
 
         fn with(launches: Vec<Launch>) -> Self {
+            Self::with_search_path(launches, None)
+        }
+
+        fn with_search_path(launches: Vec<Launch>, search_path: Option<OsString>) -> Self {
             let (started, launched) = mpsc::unbounded_channel();
             let launcher = FakeLauncher {
                 launches: Mutex::new(VecDeque::from(launches)),
                 started,
             };
             Self {
-                forwarder: EventForwarder::new(Box::new(launcher)),
+                forwarder: EventForwarder::new(Box::new(launcher), search_path),
                 launched,
             }
         }
@@ -867,6 +937,99 @@ mod tests {
         }
         tokio::task::yield_now().await;
         assert_eq!(harness.helpers_started(), 0);
+    }
+
+    /// A program file named `name` in a new directory `dir` of `root`, executable when `executable`.
+    fn program_file(root: &Path, dir: &str, name: &str, executable: bool) -> AbsPathBuf {
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        AbsPathBuf::new(file).unwrap()
+    }
+
+    /// The program the helper of a command with `helper` and the project root `project_root`
+    /// is started as, with `search_path` as the daemon's `PATH`.
+    async fn started_program(
+        helper: &str,
+        project_root: &Path,
+        search_path: &[PathBuf],
+    ) -> AbsPathBuf {
+        let mut harness =
+            Harness::with_search_path(vec![], Some(std::env::join_paths(search_path).unwrap()));
+        let command = TestCommand {
+            project_root: ProjectRoot::new_unchecked(
+                AbsNormPathBuf::new(project_root.to_owned()).unwrap(),
+            ),
+            settings: settings(&format!(
+                r#"{{"enabled": true, "helper": "{helper}", "always": true}}"#
+            )),
+            ..TestCommand::new()
+        };
+        let _observer = command.start(&harness).unwrap();
+        harness.helper().await.program
+    }
+
+    #[tokio::test]
+    async fn a_bare_helper_name_is_looked_up_on_the_daemons_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let name = if cfg!(windows) {
+            "forwarder.exe"
+        } else {
+            "forwarder"
+        };
+        #[cfg(unix)]
+        program_file(dir.path(), "not-executable", name, false);
+        let on_path = program_file(dir.path(), "bin", name, true);
+        program_file(dir.path(), "later", name, true);
+        let search_path = [
+            PathBuf::from("relative"),
+            dir.path().join("missing"),
+            dir.path().join("not-executable"),
+            dir.path().join("bin"),
+            dir.path().join("later"),
+        ];
+
+        assert_eq!(started_program(name, &root, &search_path).await, on_path);
+        // A bare name found nowhere is the project root's, which fails to start.
+        assert_eq!(
+            started_program("no-such-helper", &root, &search_path).await,
+            AbsPathBuf::new(root.join("no-such-helper")).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_in_the_project_root_or_named_by_a_path_is_not_looked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        program_file(dir.path(), "bin", "forwarder", true);
+        program_file(dir.path(), "bin/tools", "forwarder", true);
+        let in_project = program_file(dir.path(), "project", "forwarder", true);
+        let search_path = [dir.path().join("bin")];
+
+        assert_eq!(
+            started_program("forwarder", &root, &search_path).await,
+            in_project
+        );
+        assert_eq!(
+            started_program("tools/forwarder", &root, &search_path).await,
+            AbsPathBuf::new(root.join("tools/forwarder")).unwrap()
+        );
+        let absolute = dir.path().join("elsewhere/forwarder");
+        assert_eq!(
+            started_program(absolute.to_str().unwrap(), &root, &search_path).await,
+            AbsPathBuf::new(absolute).unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]

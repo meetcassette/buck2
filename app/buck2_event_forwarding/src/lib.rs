@@ -12,7 +12,8 @@
 //! metadata asks for it, in the format of Buck2's own event logs.
 //!
 //! When the daemon's Buck settings turn event forwarding on (`event_forwarding.enabled`), name a
-//! helper program (`event_forwarding.helper`, resolved against the project root when relative) and
+//! helper program (`event_forwarding.helper`, resolved against the project root when relative, and
+//! looked up on the daemon's `PATH` when it is a bare name that names no file in the project root) and
 //! list trigger keys (`event_forwarding.trigger_client_metadata`), the daemon starts the helper
 //! once for each command whose client metadata has a non-blank value for one of the trigger keys,
 //! as the command starts: with no arguments, in the project root, with the daemon's environment,
@@ -78,7 +79,7 @@ use crate::helper::ProcessLauncher;
 use crate::writer::EventForwarder;
 
 static FORWARDER: LazyLock<EventForwarder> =
-    LazyLock::new(|| EventForwarder::new(Box::new(ProcessLauncher)));
+    LazyLock::new(|| EventForwarder::new(Box::new(ProcessLauncher), std::env::var_os("PATH")));
 
 pub fn init_late_bindings() {
     COMMAND_LIFECYCLE_OBSERVER.init(Some(&*FORWARDER));
