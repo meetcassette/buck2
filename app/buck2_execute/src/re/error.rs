@@ -17,6 +17,8 @@ use remote_execution::REClientError;
 use remote_execution::TCode;
 use remote_execution::TCodeReasonGroup;
 #[cfg(not(fbcode_build))]
+use remote_execution::UnresolvedHeader;
+#[cfg(not(fbcode_build))]
 use remote_execution::UnsupportedDigestFunction;
 
 pub fn get_re_error_tag(tcode: &TCode) -> ErrorTag {
@@ -115,6 +117,12 @@ pub(crate) fn with_error_handler<T>(
                     ErrorTag::ReUnsupportedDigestFunction,
                     "{unsupported}"
                 ));
+            }
+            // Not an RE error, so that `new_retry` returns it at once: every attempt sends the same
+            // headers.
+            #[cfg(not(fbcode_build))]
+            if let Some(unresolved) = e.downcast_ref::<UnresolvedHeader>() {
+                return Err(buck2_error!(ErrorTag::Input, "{unresolved}"));
             }
 
             let (code, group) = e

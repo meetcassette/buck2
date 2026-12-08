@@ -476,32 +476,82 @@ impl ServerOfCapabilities<'_> {
     }
 }
 
+/// A header of `[buck2_re_client] http_headers` that the client cannot send. No server has been
+/// asked, and asking again cannot help: the buckconfig, or the daemon's environment, has to change.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`[buck2_re_client] http_headers` has a header `{name}`, but {problem}")]
+pub struct UnresolvedHeader {
+    /// As configured: the value is left out, as it may be a secret.
+    name: String,
+    problem: HeaderProblem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum HeaderProblem {
+    #[error("`${0}` is not set in the environment that the buck2 daemon started in: {RESTART}")]
+    Unset(String),
+    #[error("`${0}` is not Unicode in the environment that the buck2 daemon started in: {RESTART}")]
+    NotUnicode(String),
+    #[error("its {part} is not one that a gRPC header can have{}", fix(.variables))]
+    Invalid {
+        part: &'static str,
+        variables: Vec<String>,
+    },
+}
+
+const RESTART: &str =
+    "export it, then run `buck2 kill` so that the next command starts a daemon that has it";
+
+fn fix(variables: &[String]) -> String {
+    if variables.is_empty() {
+        return ": change it in the buckconfig".to_owned();
+    }
+    let names: Vec<String> = variables.iter().map(|v| format!("`${v}`")).collect();
+    format!(
+        ", with {} as the daemon has it: {RESTART}",
+        names.join(", ")
+    )
+}
+
 #[derive(Clone, Dupe)]
 struct InjectHeadersInterceptor {
     headers: Arc<Vec<(MetadataKey<metadata::Ascii>, MetadataValue<metadata::Ascii>)>>,
 }
 
 impl InjectHeadersInterceptor {
-    pub fn new(headers: &[HttpHeader]) -> anyhow::Result<Self> {
+    pub fn new(headers: &[HttpHeader]) -> Result<Self, UnresolvedHeader> {
+        Self::with_env(headers, |v| std::env::var(v))
+    }
+
+    fn with_env(
+        headers: &[HttpHeader],
+        getter: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, UnresolvedHeader> {
         let headers = headers
             .iter()
             .map(|h| {
                 // This means we can't have `$` in a header key or value, which isn't great. On the
                 // flip side, env vars are good for things like credentials, which those headers
                 // are likely to contain. In time, we should allow escaping.
-                let key = substitute_env_vars(&h.key)?;
-                let value = substitute_env_vars(&h.value)?;
-
+                let unresolved = |problem| UnresolvedHeader {
+                    name: h.key.clone(),
+                    problem,
+                };
+                let invalid = |part, configured: &str| {
+                    unresolved(HeaderProblem::Invalid {
+                        part,
+                        variables: env_var_names(configured),
+                    })
+                };
+                let key = substitute_env_vars_impl(&h.key, &getter).map_err(unresolved)?;
+                let value = substitute_env_vars_impl(&h.value, &getter).map_err(unresolved)?;
                 let key = MetadataKey::<metadata::Ascii>::from_bytes(key.as_bytes())
-                    .with_context(|| format!("Invalid key in header: `{key}: {value}`"))?;
-
-                let value = MetadataValue::try_from(&value)
-                    .with_context(|| format!("Invalid value in header: `{key}: {value}`"))?;
-
-                anyhow::Ok((key, value))
+                    .map_err(|_| invalid("name", &h.key))?;
+                let value =
+                    MetadataValue::try_from(&value).map_err(|_| invalid("value", &h.value))?;
+                Ok((key, value))
             })
-            .collect::<Result<_, _>>()
-            .context("Error converting headers")?;
+            .collect::<Result<_, _>>()?;
 
         Ok(Self {
             headers: Arc::new(headers),
@@ -2450,25 +2500,24 @@ fn with_re_metadata<T>(
     msg
 }
 
-/// Replace occurrences of $FOO in a string with the value of the env var $FOO.
-fn substitute_env_vars(s: &str) -> anyhow::Result<String> {
-    substitute_env_vars_impl(s, |v| std::env::var(v))
-}
+static ENV_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("\\$[a-zA-Z_][a-zA-Z_0-9]*").unwrap());
 
+/// Replace occurrences of $FOO in a string with the value of the env var $FOO.
 fn substitute_env_vars_impl(
     s: &str,
     getter: impl Fn(&str) -> Result<String, VarError>,
-) -> anyhow::Result<String> {
-    static ENV_REGEX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new("\\$[a-zA-Z_][a-zA-Z_0-9]*").unwrap());
-
+) -> Result<String, HeaderProblem> {
     let mut out = String::with_capacity(s.len());
     let mut last_idx = 0;
 
     for mat in ENV_REGEX.find_iter(s) {
         out.push_str(&s[last_idx..mat.start()]);
         let var = &mat.as_str()[1..];
-        let val = getter(var).with_context(|| format!("Error substituting `{}`", mat.as_str()))?;
+        let val = getter(var).map_err(|e| match e {
+            VarError::NotPresent => HeaderProblem::Unset(var.to_owned()),
+            VarError::NotUnicode(_) => HeaderProblem::NotUnicode(var.to_owned()),
+        })?;
         out.push_str(&val);
         last_idx = mat.end();
     }
@@ -2478,6 +2527,14 @@ fn substitute_env_vars_impl(
     }
 
     Ok(out)
+}
+
+/// The variables that `s` names, without their `$`.
+fn env_var_names(s: &str) -> Vec<String> {
+    ENV_REGEX
+        .find_iter(s)
+        .map(|m| m.as_str()[1..].to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -4340,6 +4397,52 @@ mod tests {
         assert_eq!(substitute_env_vars_impl("foo", getter).unwrap(), "foo");
         assert_eq!(substitute_env_vars_impl("FOO", getter).unwrap(), "FOO");
         assert!(substitute_env_vars_impl("$FOO$BAZ", getter).is_err());
+    }
+
+    /// The message of the header that `with_env` cannot resolve, with these variables set.
+    fn unresolved(key: &str, value: &str, vars: &[(&str, &str)]) -> String {
+        let header = HttpHeader {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        };
+        let getter = |name: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+                .ok_or(VarError::NotPresent)
+        };
+        let error = InjectHeadersInterceptor::with_env(&[header], getter)
+            .err()
+            .expect("Should not resolve");
+        error.to_string()
+    }
+
+    #[test]
+    fn test_unresolved_header_says_what_to_fix() {
+        let unset = unresolved("x-api-key", "$KEY", &[]);
+        for part in [
+            "`[buck2_re_client] http_headers`",
+            "`x-api-key`",
+            "`$KEY`",
+            "not set",
+        ] {
+            assert!(unset.contains(part), "{part} in {unset}");
+        }
+        assert!(
+            unset.contains("export it, then run `buck2 kill`"),
+            "{unset}"
+        );
+
+        let invalid = unresolved("x-api-key", "Bearer $KEY", &[("KEY", "sekrit\n")]);
+        assert!(
+            invalid.contains("its value") && invalid.contains("`$KEY`"),
+            "{invalid}"
+        );
+        assert!(!invalid.contains("sekrit"), "{invalid}");
+
+        let invalid = unresolved("x api key", "v", &[]);
+        assert!(invalid.contains("its name"), "{invalid}");
+        assert!(invalid.contains("change it in the buckconfig"), "{invalid}");
     }
 }
 

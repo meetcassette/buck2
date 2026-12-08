@@ -2444,6 +2444,75 @@ mod tests {
         Ok(())
     }
 
+    /// A configuration of the open source client, which tries to connect `retries` times.
+    #[cfg(not(fbcode_build))]
+    fn oss_config(
+        temp: &buck2_core::fs::project::ProjectRootTemp,
+        retries: usize,
+        re: buck2_re_configuration::Buck2OssReConfiguration,
+    ) -> RemoteExecutionConfig {
+        RemoteExecutionConfig {
+            fb: buck2_common::fbinit::get_or_init_fbcode_globals(),
+            skip_remote_cache: false,
+            connection_retries: retries,
+            static_metadata: Arc::new(buck2_re_configuration::RemoteExecutionStaticMetadata(re)),
+            logs_dir_path: None,
+            materialization_path_hint: temp.path().root().to_buf(),
+            is_paranoid_mode: false,
+            digest_algorithms: vec![DigestAlgorithm::Sha256],
+        }
+    }
+
+    /// The configuration of a client of the server at `address` for everything, that sends
+    /// `x-api-key` with the value `key`.
+    #[cfg(not(fbcode_build))]
+    fn oss_client_of(address: &str, key: &str) -> buck2_re_configuration::Buck2OssReConfiguration {
+        buck2_re_configuration::Buck2OssReConfiguration {
+            engine_address: Some(address.to_owned()),
+            cas_address: Some(address.to_owned()),
+            action_cache_address: Some(address.to_owned()),
+            http_headers: vec![buck2_re_configuration::HttpHeader {
+                key: "x-api-key".to_owned(),
+                value: key.to_owned(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[tokio::test]
+    async fn test_an_unset_header_variable_is_not_retried() -> buck2_error::Result<()> {
+        let temp = buck2_core::fs::project::ProjectRootTemp::new()?;
+        // Nothing listens there: each retry would sleep, 45 seconds in all.
+        let config = oss_config(
+            &temp,
+            10,
+            oss_client_of("grpc://127.0.0.1:1", "$BUCK2_TEST_RE_KEY_THAT_IS_NEVER_SET"),
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            RemoteExecutionClient::new_retry(&config),
+        )
+        .await
+        .expect("the variable is unset in every attempt")
+        .err()
+        .expect("the header cannot be sent");
+        assert!(
+            error.find_typed_context::<RemoteExecutionError>().is_none(),
+            "{error:#}"
+        );
+        assert!(error.has_tag(buck2_error::ErrorTag::Input), "{error:#}");
+        let message = format!("{error:#}");
+        for part in [
+            "`[buck2_re_client] http_headers`",
+            "`$BUCK2_TEST_RE_KEY_THAT_IS_NEVER_SET` is not set",
+            "`buck2 kill`",
+        ] {
+            assert!(message.contains(part), "{part} in {message}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_chunks_skips() {
         assert_eq!(chunks(Vec::<usize>::new(), 1).next(), None);
