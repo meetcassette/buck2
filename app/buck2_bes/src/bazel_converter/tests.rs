@@ -335,6 +335,438 @@ fn profile_critical_path_is_one_thread_with_a_zero_duration_entry() {
     );
 }
 
+fn profile_slices<'a>(profile: &'a serde_json::Value, name: &str) -> Vec<&'a serde_json::Value> {
+    profile["traceEvents"]
+        .as_array()
+        .expect("trace events")
+        .iter()
+        .filter(|event| event["ph"] == "X" && event["name"] == name)
+        .collect()
+}
+
+fn micros_duration(micros: i64) -> prost_types::Duration {
+    prost_types::Duration {
+        seconds: micros / 1_000_000,
+        nanos: ((micros % 1_000_000) * 1_000) as i32,
+    }
+}
+
+fn record_span_start_at(
+    builder: &mut CommandProfileBuilder,
+    span_id: u64,
+    parent_id: u64,
+    micros: i64,
+    data: buck2_data::span_start_event::Data,
+) {
+    let start = buck2_data::SpanStartEvent { data: Some(data) };
+    let event = trace_event_at(
+        span_id,
+        parent_id,
+        micros,
+        buck2_data::buck_event::Data::SpanStart(start.clone()),
+    );
+    builder.record_span_start(&event, &start);
+}
+
+fn record_span_end_at(
+    builder: &mut CommandProfileBuilder,
+    span_id: u64,
+    parent_id: u64,
+    micros: i64,
+    duration_us: i64,
+    data: buck2_data::span_end_event::Data,
+) {
+    let end = buck2_data::SpanEndEvent {
+        data: Some(data),
+        duration: Some(micros_duration(duration_us)),
+        ..Default::default()
+    };
+    let event = trace_event_at(
+        span_id,
+        parent_id,
+        micros,
+        buck2_data::buck_event::Data::SpanEnd(end.clone()),
+    );
+    builder.record_span_end(&event, &end, false);
+}
+
+/// buck2 opens `ReSubmit` inside an executor stage, which the profile leaves out: the slot wait
+/// still belongs on its action's row.
+#[test]
+fn profile_re_submit_is_a_slot_wait_on_the_actions_row() {
+    let mut builder = CommandProfileBuilder::default();
+    record_span_start_at(
+        &mut builder,
+        3,
+        0,
+        0,
+        buck2_data::span_start_event::Data::ActionExecution(buck2_data::ActionExecutionStart {
+            kind: buck2_data::ActionKind::Run as i32,
+            name: Some(buck2_data::ActionName {
+                category: "vitest".to_owned(),
+                identifier: "a.test.ts".to_owned(),
+            }),
+            ..Default::default()
+        }),
+    );
+    record_span_start_at(
+        &mut builder,
+        4,
+        3,
+        1_000,
+        buck2_data::span_start_event::Data::ExecutorStage(buck2_data::ExecutorStageStart::default()),
+    );
+    record_span_start_at(
+        &mut builder,
+        5,
+        4,
+        2_000,
+        buck2_data::span_start_event::Data::ReSubmit(buck2_data::ReSubmitStart {}),
+    );
+    record_span_end_at(
+        &mut builder,
+        5,
+        4,
+        2_000 + 1_640_000,
+        1_640_000,
+        buck2_data::span_end_event::Data::ReSubmit(buck2_data::ReSubmitEnd {
+            slot_wait_us: 1_600_000,
+            request_prep_us: 20_000,
+            rpc_open_us: 15_000,
+            free_slots_hint: 0,
+        }),
+    );
+    record_span_end_at(
+        &mut builder,
+        4,
+        3,
+        2_000_000,
+        1_999_000,
+        buck2_data::span_end_event::Data::ExecutorStage(buck2_data::ExecutorStageEnd::default()),
+    );
+    record_span_end_at(
+        &mut builder,
+        3,
+        0,
+        3_000_000,
+        3_000_000,
+        buck2_data::span_end_event::Data::ActionExecution(Box::default()),
+    );
+    let profile = profile_of(&builder);
+
+    let action = profile_tid(&profile, "vitest:a.test.ts");
+    let slot_wait = profile_slices(&profile, "RE slot wait");
+    assert_eq!(slot_wait.len(), 1);
+    let slot_wait = slot_wait[0];
+    assert_eq!(slot_wait["tid"].as_i64(), Some(action));
+    assert_eq!(slot_wait["ts"].as_i64(), Some(2_000));
+    assert_eq!(slot_wait["dur"].as_i64(), Some(1_600_000));
+    assert_eq!(slot_wait["args"]["slot_wait_us"], 1_600_000);
+    assert_eq!(slot_wait["args"]["free_slots_hint"], 0);
+    let submit = profile_slices(&profile, "RE submit");
+    assert_eq!(submit.len(), 1);
+    assert_eq!(submit[0]["tid"].as_i64(), Some(action));
+    assert_eq!(submit[0]["ts"].as_i64(), Some(1_602_000));
+    assert_eq!(submit[0]["dur"].as_i64(), Some(40_000));
+    assert_eq!(submit[0]["args"]["request_prep_us"], 20_000);
+    assert!(builder.skipped_parents.is_empty());
+}
+
+/// A span under `ReSubmit` that starts after the slot wait nests under the rest of the split span,
+/// not the slot wait it would not fit in.
+#[test]
+fn profile_re_submit_child_after_the_slot_wait_nests_under_the_rest() {
+    let mut builder = CommandProfileBuilder::default();
+    record_span_start_at(
+        &mut builder,
+        3,
+        0,
+        0,
+        buck2_data::span_start_event::Data::ActionExecution(buck2_data::ActionExecutionStart {
+            kind: buck2_data::ActionKind::Run as i32,
+            name: Some(buck2_data::ActionName {
+                category: "vitest".to_owned(),
+                identifier: "a.test.ts".to_owned(),
+            }),
+            ..Default::default()
+        }),
+    );
+    record_span_start_at(
+        &mut builder,
+        5,
+        3,
+        2_000,
+        buck2_data::span_start_event::Data::ReSubmit(buck2_data::ReSubmitStart {}),
+    );
+    // No buck2 span is a child of `ReSubmit` yet, so this one is pushed as the converter would
+    // push one, when it ends before its parent.
+    builder.push_completed(profile_span(
+        6,
+        5,
+        "submit detail",
+        ProfileLane::ActionStages,
+        // Event timestamps start at 1 s.
+        1_000_000 + 1_610_000,
+        10_000,
+    ));
+    record_span_end_at(
+        &mut builder,
+        5,
+        3,
+        2_000 + 1_640_000,
+        1_640_000,
+        buck2_data::span_end_event::Data::ReSubmit(buck2_data::ReSubmitEnd {
+            slot_wait_us: 1_600_000,
+            request_prep_us: 20_000,
+            rpc_open_us: 15_000,
+            free_slots_hint: 0,
+        }),
+    );
+    record_span_end_at(
+        &mut builder,
+        3,
+        0,
+        3_000_000,
+        3_000_000,
+        buck2_data::span_end_event::Data::ActionExecution(Box::default()),
+    );
+    let profile = profile_of(&builder);
+
+    let action = profile_tid(&profile, "vitest:a.test.ts");
+    let submit = profile_slices(&profile, "RE submit");
+    assert_eq!(submit.len(), 1);
+    assert_eq!(submit[0]["tid"].as_i64(), Some(action));
+    assert_eq!(submit[0]["ts"].as_i64(), Some(1_602_000));
+    let detail = profile_slices(&profile, "submit detail");
+    assert_eq!(detail.len(), 1);
+    assert_eq!(detail[0]["tid"].as_i64(), Some(action));
+    assert_eq!(detail[0]["ts"].as_i64(), Some(1_610_000));
+}
+
+#[test]
+fn profile_re_submit_without_a_slot_wait_stays_whole() {
+    let span = profile_span(
+        5,
+        3,
+        RE_SUBMIT_SPAN_NAME,
+        ProfileLane::ActionStages,
+        10,
+        300,
+    );
+    let (whole, rest) = re_submit_profile_spans(span, &buck2_data::ReSubmitEnd::default());
+    assert_eq!(
+        (whole.name.as_str(), whole.start_us, whole.duration_us),
+        (RE_SUBMIT_SPAN_NAME, 10, 300)
+    );
+    assert!(rest.is_none());
+    // Rounded to two significant figures, the wait can come out longer than the span.
+    let span = profile_span(
+        5,
+        3,
+        RE_SUBMIT_SPAN_NAME,
+        ProfileLane::ActionStages,
+        10,
+        1_234,
+    );
+    let (slot_wait, rest) = re_submit_profile_spans(
+        span,
+        &buck2_data::ReSubmitEnd {
+            slot_wait_us: 1_300,
+            ..Default::default()
+        },
+    );
+    assert_eq!((slot_wait.span_id, slot_wait.duration_us), (5, 1_234));
+    assert!(rest.is_none());
+}
+
+/// An action on the critical path carries its queue and run times, and its own spans (the slot
+/// wait, RE's phases) are copied beneath it on the Critical Path thread.
+#[test]
+fn profile_critical_path_entry_shows_where_its_time_went() {
+    use buck2_data::critical_path_entry2::Entry;
+    let mut builder = CommandProfileBuilder {
+        command_started_at_us: Some(0),
+        ..Default::default()
+    };
+    let stage = ProfileLane::ActionStages;
+    builder.completed_spans = vec![
+        profile_span(
+            10,
+            0,
+            "vitest:a.test.ts",
+            ProfileLane::Actions,
+            1_000,
+            10_000,
+        ),
+        profile_span(11, 10, "ActionCache GetActionResult", stage, 1_100, 400),
+        profile_span(12, 10, "RE slot wait", stage, 2_000, 5_000),
+        profile_span(13, 10, "RE queue", stage, 7_000, 2_000),
+        // Overlaps the queue: it stays on the action's rows only.
+        profile_span(14, 10, "CAS FindMissingBlobs", stage, 8_000, 500),
+        profile_span(15, 10, "RE execution", stage, 9_000, 1_500),
+        profile_span(16, 15, "execution detail", stage, 9_100, 100),
+        // Another action's span.
+        profile_span(20, 0, "write srcs.tsv", ProfileLane::Actions, 500, 300),
+        profile_span(21, 20, "write detail", stage, 600, 100),
+    ];
+    builder.critical_path = vec![buck2_data::CriticalPathEntry2 {
+        span_ids: vec![10],
+        start_offset_ns: Some(1_000_000),
+        duration: Some(micros_duration(10_000)),
+        total_duration: Some(micros_duration(10_000)),
+        user_duration: Some(micros_duration(1_500)),
+        queue_duration: Some(micros_duration(2_000)),
+        entry: Some(Entry::ActionExecution(
+            buck2_data::critical_path_entry2::ActionExecution {
+                name: Some(buck2_data::ActionName {
+                    category: "vitest".to_owned(),
+                    identifier: "a.test.ts".to_owned(),
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }];
+    let profile = profile_of(&builder);
+
+    let critical = profile_thread_names(&profile)
+        .into_iter()
+        .filter(|name| name.starts_with("Critical Path"))
+        .count();
+    assert_eq!(critical, 1);
+    let entry = profile["traceEvents"]
+        .as_array()
+        .expect("trace events")
+        .iter()
+        .find(|event| event["cat"] == "critical path component")
+        .expect("entry");
+    assert_eq!(entry["args"]["run_us"], 1_500);
+    assert_eq!(entry["args"]["queue_us"], 2_000);
+    assert_eq!(entry["args"]["duration_us"], 10_000);
+    assert_eq!(entry["args"]["span_ids"], serde_json::json!([10]));
+    let tid = entry["tid"].as_i64().expect("tid");
+    let on_critical_path = |name: &str| {
+        profile_slices(&profile, name)
+            .iter()
+            .filter(|slice| slice["tid"].as_i64() == Some(tid))
+            .map(|slice| {
+                (
+                    slice["ts"].as_i64().expect("ts"),
+                    slice["dur"].as_i64().expect("dur"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        on_critical_path("ActionCache GetActionResult"),
+        vec![(1_100, 400)]
+    );
+    assert_eq!(on_critical_path("RE slot wait"), vec![(2_000, 5_000)]);
+    assert_eq!(on_critical_path("RE queue"), vec![(7_000, 2_000)]);
+    assert_eq!(on_critical_path("RE execution"), vec![(9_000, 1_500)]);
+    assert_eq!(on_critical_path("execution detail"), vec![(9_100, 100)]);
+    assert!(on_critical_path("CAS FindMissingBlobs").is_empty());
+    assert!(on_critical_path("write detail").is_empty());
+    // The originals stay where they were.
+    assert_ne!(profile_tid(&profile, "vitest:a.test.ts"), tid);
+    assert_eq!(profile_slices(&profile, "RE slot wait").len(), 2);
+}
+
+/// buck2 records a wait between critical path entries as non-critical time with no duration; it
+/// is drawn at its length, not as a 1us sliver.
+#[test]
+fn profile_critical_path_wait_is_drawn_at_its_length() {
+    use buck2_data::critical_path_entry2::Entry;
+    let entry = |offset_us: i64, duration_us: i64, e: Entry| buck2_data::CriticalPathEntry2 {
+        start_offset_ns: Some(offset_us as u64 * 1_000),
+        duration: Some(micros_duration(duration_us)),
+        entry: Some(e),
+        ..Default::default()
+    };
+    let critical_path = vec![
+        entry(
+            125_000,
+            4_059_615,
+            Entry::Analysis(buck2_data::critical_path_entry2::Analysis::default()),
+        ),
+        buck2_data::CriticalPathEntry2 {
+            non_critical_path_duration: Some(micros_duration(12_786_451)),
+            ..entry(
+                4_184_672,
+                0,
+                Entry::Waiting(buck2_data::critical_path_entry2::Waiting {
+                    category: Some("unknown".to_owned()),
+                }),
+            )
+        },
+        entry(
+            16_971_123,
+            4_033_695,
+            Entry::ActionExecution(buck2_data::critical_path_entry2::ActionExecution {
+                name: Some(buck2_data::ActionName {
+                    category: "write".to_owned(),
+                    identifier: "srcs.tsv".to_owned(),
+                }),
+                ..Default::default()
+            }),
+        ),
+        // A connector buck2 times at nothing at all stays a sliver.
+        entry(
+            21_004_819,
+            0,
+            Entry::Waiting(buck2_data::critical_path_entry2::Waiting {
+                category: Some("unknown".to_owned()),
+            }),
+        ),
+    ];
+    let mut spans = Vec::new();
+    append_critical_path_spans(&mut spans, Some(0), &critical_path);
+
+    let drawn = spans
+        .iter()
+        .map(|span| (span.name.as_str(), span.start_us, span.duration_us))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        drawn,
+        vec![
+            ("analysis", 125_000, 4_059_615),
+            ("waiting (unknown)", 4_184_672, 12_786_451),
+            ("write srcs.tsv", 16_971_123, 4_033_695),
+            ("waiting (unknown)", 21_004_819, 1),
+        ]
+    );
+    let wait = &spans[1].args;
+    assert_eq!(wait["non_critical_path_us"], 12_786_451);
+    assert_eq!(wait["duration_us"], 0);
+    assert_eq!(wait["after"], "analysis");
+    assert_eq!(wait["before"], "write srcs.tsv");
+}
+
+/// Only a `Waiting` entry is drawn over its non-critical time. Any other entry with no critical
+/// duration, such as page-ins that were all off the critical path, stays a sliver.
+#[test]
+fn profile_critical_path_stretches_only_waits() {
+    use buck2_data::critical_path_entry2::Entry;
+    let critical_path = vec![buck2_data::CriticalPathEntry2 {
+        start_offset_ns: Some(1_000_000),
+        duration: Some(micros_duration(0)),
+        non_critical_path_duration: Some(micros_duration(500_000)),
+        entry: Some(Entry::PageIn(buck2_data::critical_path_entry2::PageIn {
+            key_type: "analysis_key".to_owned(),
+            count: 3,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }];
+    let mut spans = Vec::new();
+    append_critical_path_spans(&mut spans, Some(0), &critical_path);
+
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start_us, spans[0].duration_us), (1_000, 1));
+    assert_eq!(spans[0].args["non_critical_path_us"], 500_000);
+    assert_eq!(spans[0].args["duration_us"], 0);
+}
+
 fn progress_payload(events: &[bep::BuildEvent]) -> &bep::Progress {
     events
         .iter()

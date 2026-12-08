@@ -178,6 +178,12 @@ struct CommandProfileBuilder {
     next_synthetic_span_id: u64,
     dropped_spans: usize,
     critical_path: Vec<buck2_data::CriticalPathEntry2>,
+    /// Open spans left out of the profile (ExecutorStage), by span id, with their parent ids, so
+    /// that their children take the nearest ancestor that is in the profile as their parent.
+    skipped_parents: BTreeMap<u64, u64>,
+    /// `ReSubmit` spans split into a slot wait and the rest, by span id, with the rest's start and
+    /// id: a child that starts in the rest is drawn under it.
+    split_re_submits: BTreeMap<u64, (i64, u64)>,
 }
 
 /// Lays profile spans out on Chrome-trace threads so that slices on one thread always nest.
@@ -2872,6 +2878,7 @@ impl CommandProfileBuilder {
         // them from the command profile; action-level and synthesized RE-phase
         // spans carry the useful timing. Remove this guard to re-enable them.
         if matches!(data, buck2_data::span_start_event::Data::ExecutorStage(_)) {
+            self.skipped_parents.insert(event.span_id, event.parent_id);
             return;
         }
         if let buck2_data::span_start_event::Data::Command(command) = data {
@@ -2888,7 +2895,7 @@ impl CommandProfileBuilder {
             event.span_id,
             ProfileOpenSpan {
                 span_id: event.span_id,
-                parent_id: event.parent_id,
+                parent_id: self.profile_parent(event.parent_id),
                 name: details.name,
                 lane: details.lane,
                 category: details.category,
@@ -2909,6 +2916,7 @@ impl CommandProfileBuilder {
         };
         // See record_span_start: ExecutorStage spans are excluded from the profile.
         if matches!(data, buck2_data::span_end_event::Data::ExecutorStage(_)) {
+            self.skipped_parents.remove(&event.span_id);
             return;
         }
         let duration_us = span_end
@@ -2922,16 +2930,19 @@ impl CommandProfileBuilder {
             let parent_id = open.span_id;
             let parent_start_us = open.start_us;
             let parent_end_us = open.start_us.saturating_add(duration_us);
-            self.push_completed(ProfileCompletedSpan {
-                span_id: open.span_id,
-                parent_id: open.parent_id,
-                name: open.name,
-                lane: open.lane,
-                category: open.category,
-                start_us: open.start_us,
-                duration_us,
-                args: open.args,
-            });
+            self.push_completed_span(
+                data,
+                ProfileCompletedSpan {
+                    span_id: open.span_id,
+                    parent_id: open.parent_id,
+                    name: open.name,
+                    lane: open.lane,
+                    category: open.category,
+                    start_us: open.start_us,
+                    duration_us,
+                    args: open.args,
+                },
+            );
             if let buck2_data::span_end_event::Data::ActionExecution(action) = data {
                 self.record_remote_execution_timing_spans(
                     parent_id,
@@ -2953,16 +2964,20 @@ impl CommandProfileBuilder {
         extend_json_map(&mut args, profile_span_end_args(data, tests_failed));
         let start_us = end_us.saturating_sub(duration_us);
         let parent_end_us = start_us.saturating_add(duration_us);
-        self.push_completed(ProfileCompletedSpan {
-            span_id: event.span_id,
-            parent_id: event.parent_id,
-            name: details.name,
-            lane: details.lane,
-            category: details.category,
-            start_us,
-            duration_us,
-            args,
-        });
+        let parent_id = self.profile_parent(event.parent_id);
+        self.push_completed_span(
+            data,
+            ProfileCompletedSpan {
+                span_id: event.span_id,
+                parent_id,
+                name: details.name,
+                lane: details.lane,
+                category: details.category,
+                start_us,
+                duration_us,
+                args,
+            },
+        );
         if let buck2_data::span_end_event::Data::ActionExecution(action) = data {
             self.record_remote_execution_timing_spans(
                 event.span_id,
@@ -2970,6 +2985,41 @@ impl CommandProfileBuilder {
                 parent_end_us,
                 action,
             );
+        }
+    }
+
+    /// The nearest ancestor of a span with this parent that the profile keeps, skipping the
+    /// ExecutorStage spans it leaves out. Their children would otherwise lose their action's row.
+    fn profile_parent(&self, mut parent_id: u64) -> u64 {
+        // Bounded in case a malformed log makes the chain loop.
+        for _ in 0..64 {
+            match self.skipped_parents.get(&parent_id) {
+                Some(grandparent) => parent_id = *grandparent,
+                None => break,
+            }
+        }
+        parent_id
+    }
+
+    /// Pushes a span the log recorded, split into the parts its end event times where it has them.
+    fn push_completed_span(
+        &mut self,
+        data: &buck2_data::span_end_event::Data,
+        span: ProfileCompletedSpan,
+    ) {
+        match data {
+            buck2_data::span_end_event::Data::ReSubmit(submit) => {
+                let (slot_wait, rest) = re_submit_profile_spans(span, submit);
+                let split_id = slot_wait.span_id;
+                self.push_completed(slot_wait);
+                if let Some(mut rest) = rest {
+                    rest.span_id = self.next_synthetic_profile_span_id();
+                    self.split_re_submits
+                        .insert(split_id, (rest.start_us, rest.span_id));
+                    self.push_completed(rest);
+                }
+            }
+            _ => self.push_completed(span),
         }
     }
 
@@ -3109,6 +3159,15 @@ impl CommandProfileBuilder {
                 duration_us: fallback.duration_us,
                 args: fallback.args,
             });
+        }
+        if !self.split_re_submits.is_empty() {
+            for span in &mut spans {
+                if let Some(&(rest_start_us, rest_id)) = self.split_re_submits.get(&span.parent_id)
+                    && span.start_us >= rest_start_us
+                {
+                    span.parent_id = rest_id;
+                }
+            }
         }
         append_critical_path_spans(&mut spans, self.command_started_at_us, &self.critical_path);
         let base_us = self
@@ -5340,6 +5399,11 @@ fn profile_span_start_details(
             ProfileLane::ActionStages,
             "remote",
         )),
+        buck2_data::span_start_event::Data::ReSubmit(_) => Some(profile_details(
+            RE_SUBMIT_SPAN_NAME,
+            ProfileLane::ActionStages,
+            "remote",
+        )),
         buck2_data::span_start_event::Data::RemoteRequest(request) => {
             Some(profile_remote_request_details(request))
         }
@@ -5539,6 +5603,11 @@ fn profile_span_end_details(data: &buck2_data::span_end_event::Data) -> Option<P
             ProfileLane::ActionStages,
             "remote_request",
         )),
+        buck2_data::span_end_event::Data::ReSubmit(_) => Some(profile_details(
+            RE_SUBMIT_SPAN_NAME,
+            ProfileLane::ActionStages,
+            "remote",
+        )),
         buck2_data::span_end_event::Data::Materialization(materialization) => {
             let mut details = profile_details(
                 "materialization",
@@ -5711,6 +5780,14 @@ fn profile_span_end_args(
         buck2_data::span_end_event::Data::CreateOutputSymlinks(symlinks) => {
             json_arg_u64(&mut args, "created", symlinks.symlinks.len() as u64);
         }
+        buck2_data::span_end_event::Data::ReSubmit(submit) => {
+            json_arg_u64(&mut args, "slot_wait_us", submit.slot_wait_us);
+            json_arg_u64(&mut args, "request_prep_us", submit.request_prep_us);
+            // Despite its name, no RPC is open by then: it times building the lazy stream that
+            // opens RE's `Execute` call when first polled.
+            json_arg_u64(&mut args, "rpc_open_us", submit.rpc_open_us);
+            json_arg_u64(&mut args, "free_slots_hint", submit.free_slots_hint);
+        }
         buck2_data::span_end_event::Data::SpanCancelled(_) => {
             json_arg_bool(&mut args, "cancelled", true);
         }
@@ -5778,6 +5855,39 @@ fn profile_cache_upload_details(
     add_action_identity_args(&mut details.args, key.as_ref(), name.as_ref(), 0);
     json_arg_non_empty(&mut details.args, "digest", digest);
     details
+}
+
+/// buck2's `ReSubmit` span: from starting to wait for one of buck2's RE execution slots until the
+/// RE client hands back the stream of the action's progress. That stream is lazy: RE's `Execute`
+/// call opens on its first poll, after the span has ended.
+const RE_SUBMIT_SPAN_NAME: &str = "RE submit";
+
+/// Splits a `ReSubmit` span into the wait for an execution slot, which is most of it when the
+/// slots are all taken, and the rest (building the request and the stream object, before any RPC).
+/// The first part keeps the span's id. Without a slot wait the span stays whole.
+fn re_submit_profile_spans(
+    span: ProfileCompletedSpan,
+    submit: &buck2_data::ReSubmitEnd,
+) -> (ProfileCompletedSpan, Option<ProfileCompletedSpan>) {
+    // The end event's times are rounded to two significant figures, so they need not add up.
+    let slot_wait_us = i64::try_from(submit.slot_wait_us)
+        .unwrap_or(i64::MAX)
+        .min(span.duration_us);
+    if slot_wait_us <= 0 {
+        return (span, None);
+    }
+    let rest_us = span.duration_us - slot_wait_us;
+    let rest = (rest_us > 0).then(|| ProfileCompletedSpan {
+        start_us: span.start_us.saturating_add(slot_wait_us),
+        duration_us: rest_us,
+        ..span.clone()
+    });
+    let slot_wait = ProfileCompletedSpan {
+        name: "RE slot wait".to_owned(),
+        duration_us: slot_wait_us,
+        ..span
+    };
+    (slot_wait, rest)
 }
 
 fn profile_remote_child_lane(has_action_identity: bool) -> ProfileLane {
@@ -6371,11 +6481,20 @@ fn extend_json_map(
 /// (`critical_path2`), matching Bazel's convention of a dedicated Critical Path
 /// thread in the profile. Each entry is placed at its `start_offset_ns` from the
 /// command start (falling back to sequential placement when offsets are absent).
+///
+/// An entry is drawn over the time it covers: its `duration`, or for a `Waiting` entry, which buck2
+/// records with no critical duration, its `non_critical_path_duration`. Any other entry is drawn at
+/// its `duration` even when that is zero. Its args carry the queue,
+/// run and non-critical times, and the profile's spans under the entry's own spans (`span_ids`)
+/// are copied beneath it, so the thread shows where an action's time went.
 fn append_critical_path_spans(
     spans: &mut Vec<ProfileCompletedSpan>,
     command_started_at_us: Option<i64>,
     critical_path: &[buck2_data::CriticalPathEntry2],
 ) {
+    // Apart from the ids of real spans and of the synthesized RE phases.
+    const CRITICAL_PATH_SPAN_ID_BASE: u64 = (1 << 63) | (1 << 62);
+
     if critical_path.is_empty() {
         return;
     }
@@ -6383,14 +6502,30 @@ fn append_critical_path_spans(
         .or_else(|| spans.iter().map(|span| span.start_us).min())
         .unwrap_or_default();
 
+    let mut children: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (index, span) in spans.iter().enumerate() {
+        if span.span_id != 0 && span.parent_id != 0 {
+            children.entry(span.parent_id).or_default().push(index);
+        }
+    }
+
+    let names: Vec<String> = critical_path.iter().map(critical_path_entry_name).collect();
+    let mut next_span_id = CRITICAL_PATH_SPAN_ID_BASE;
+    let mut added = Vec::new();
     let mut cursor = command_start;
-    for entry in critical_path {
-        let duration_us = entry
-            .duration
-            .as_ref()
-            .map(duration_micros)
-            .unwrap_or_default()
-            .max(1);
+    for (index, entry) in critical_path.iter().enumerate() {
+        let duration = optional_duration_micros(entry.duration.as_ref());
+        let non_critical = optional_duration_micros(entry.non_critical_path_duration.as_ref());
+        let waiting = matches!(
+            entry.entry,
+            Some(buck2_data::critical_path_entry2::Entry::Waiting(_))
+        );
+        let drawn_us = if waiting && duration == 0 {
+            non_critical
+        } else {
+            duration
+        };
+        let duration_us = drawn_us.max(1);
         // Never before the previous entry's end: durations are floored at 1us, offsets are not.
         let start_us = match entry.start_offset_ns {
             Some(offset_ns) => command_start
@@ -6401,6 +6536,7 @@ fn append_critical_path_spans(
         cursor = start_us.saturating_add(duration_us);
 
         let mut args = serde_json::Map::new();
+        json_arg_i64(&mut args, "duration_us", duration);
         if let Some(total) = entry.total_duration.as_ref() {
             json_arg_i64(&mut args, "total_duration_us", duration_micros(total));
         }
@@ -6411,18 +6547,135 @@ fn append_critical_path_spans(
                 duration_micros(improvement),
             );
         }
+        // buck2's `user_duration`: for an action, how long its command ran.
+        if let Some(run) = entry.user_duration.as_ref() {
+            json_arg_i64(&mut args, "run_us", duration_micros(run));
+        }
+        if let Some(queue) = entry.queue_duration.as_ref() {
+            json_arg_i64(&mut args, "queue_us", duration_micros(queue));
+        }
+        if entry.non_critical_path_duration.is_some() {
+            json_arg_i64(&mut args, "non_critical_path_us", non_critical);
+        }
+        if waiting {
+            // buck2 times nothing in a wait, so say what it lies between.
+            if let Some(after) = index.checked_sub(1).and_then(|i| names.get(i)) {
+                json_arg_non_empty(&mut args, "after", after);
+            }
+            if let Some(before) = names.get(index + 1) {
+                json_arg_non_empty(&mut args, "before", before);
+            }
+        }
+        if !entry.span_ids.is_empty() {
+            let span_ids = entry
+                .span_ids
+                .iter()
+                .map(|id| serde_json::json!(id))
+                .collect();
+            args.insert("span_ids".to_owned(), serde_json::Value::Array(span_ids));
+        }
 
-        spans.push(ProfileCompletedSpan {
-            span_id: 0,
+        let span_id = next_span_id;
+        next_span_id += 1;
+        let entry_span = ProfileCompletedSpan {
+            span_id,
             parent_id: 0,
-            name: critical_path_entry_name(entry),
+            name: names[index].clone(),
             lane: ProfileLane::CriticalPath,
             category: "critical path component",
             start_us,
             duration_us,
             args,
+        };
+        let below = critical_path_entry_children(
+            spans,
+            &children,
+            &entry.span_ids,
+            &entry_span,
+            &mut next_span_id,
+        );
+        added.push(entry_span);
+        added.extend(below);
+    }
+    spans.extend(added);
+}
+
+/// Most spans copied beneath one critical path entry.
+const MAX_CRITICAL_PATH_ENTRY_CHILDREN: usize = 256;
+
+/// Copies of the spans under `span_ids` for the Critical Path thread, as children of `entry`.
+/// Only spans that nest on one thread are kept: each within its parent and clear of its earlier
+/// siblings. Overlapping requests, say, stay on the action's own rows.
+fn critical_path_entry_children(
+    spans: &[ProfileCompletedSpan],
+    children: &BTreeMap<u64, Vec<usize>>,
+    span_ids: &[u64],
+    entry: &ProfileCompletedSpan,
+    next_span_id: &mut u64,
+) -> Vec<ProfileCompletedSpan> {
+    let mut descendants = Vec::new();
+    let mut parents: Vec<u64> = span_ids.to_vec();
+    while let Some(parent) = parents.pop() {
+        for &index in children.get(&parent).map(Vec::as_slice).unwrap_or_default() {
+            if descendants.len() >= MAX_CRITICAL_PATH_ENTRY_CHILDREN * 4 {
+                break;
+            }
+            descendants.push(index);
+            parents.push(spans[index].span_id);
+        }
+    }
+    descendants.sort_by(|&left, &right| {
+        let (left, right) = (&spans[left], &spans[right]);
+        left.start_us
+            .cmp(&right.start_us)
+            .then_with(|| right.duration_us.cmp(&left.duration_us))
+            .then_with(|| left.span_id.cmp(&right.span_id))
+    });
+
+    let entry_end = entry.start_us.saturating_add(entry.duration_us);
+    // Kept spans still open, as (original id, copy id, start, end); the entry itself at the bottom.
+    let mut open = vec![(0, entry.span_id, entry.start_us, entry_end)];
+    let mut copies = Vec::new();
+    for index in descendants {
+        if copies.len() >= MAX_CRITICAL_PATH_ENTRY_CHILDREN {
+            break;
+        }
+        let span = &spans[index];
+        let span_end = span.start_us.saturating_add(span.duration_us);
+        while open.len() > 1 && open.last().is_some_and(|top| top.3 <= span.start_us) {
+            open.pop();
+        }
+        let &(parent, parent_copy, parent_start, parent_end) = open.last().expect("entry");
+        let is_parent = if open.len() == 1 {
+            span_ids.contains(&span.parent_id)
+        } else {
+            parent == span.parent_id
+        };
+        // Offsets and span timestamps come from different clocks reads: clamp to the parent.
+        let start_us = span.start_us.clamp(parent_start, parent_end);
+        let end_us = span_end.clamp(start_us, parent_end);
+        if !is_parent || end_us <= start_us {
+            continue;
+        }
+        let copy_id = *next_span_id;
+        *next_span_id += 1;
+        open.push((span.span_id, copy_id, start_us, end_us));
+        copies.push(ProfileCompletedSpan {
+            span_id: copy_id,
+            parent_id: parent_copy,
+            name: span.name.clone(),
+            lane: ProfileLane::CriticalPath,
+            category: span.category,
+            start_us,
+            duration_us: end_us - start_us,
+            args: span.args.clone(),
         });
     }
+    copies
+}
+
+fn optional_duration_micros(duration: Option<&prost_types::Duration>) -> i64 {
+    duration.map(duration_micros).unwrap_or_default()
 }
 
 fn critical_path_entry_name(entry: &buck2_data::CriticalPathEntry2) -> String {
