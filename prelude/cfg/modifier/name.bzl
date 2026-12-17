@@ -6,6 +6,11 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+# A value of a `constraint()` is its sub target, e.g. `prelude//os/constraints:os[linux]`;
+# a `constraint_value` is its own target.
+def _value_name(label) -> str:
+    return str(label.sub_target[0]) if label.sub_target else str(label.name)
+
 # This is an ordered dictionary of constraint setting target to an optional transform.
 # The constraint settings listed below are used to name the configuration, where the first
 # constraint settings are named first in the configuration. The transform, if specified,
@@ -29,6 +34,9 @@ NAMED_CONSTRAINT_SETTINGS = {
     "fbcode//fdo/constraints:fdo": (lambda label: str(label.name)),
     "ovr_config//build_mode/default_opt_cxx:default_opt_cxx_setting": (lambda label: "opt-by-default" if str(label.sub_target[0]) == "enabled" else None),
     "ovr_config//build_mode:arvr_mode": (lambda label: "arvr" if str(label.sub_target[0]) == "enabled" else None),
+    # `prelude//`'s os and cpu, so they name a configuration too, e.g. `cfg:linux-arm64`.
+    "prelude//os/constraints:os": _value_name,
+    "prelude//cpu/constraints:cpu": _value_name,
 }
 
 # Mark all modifier generated configurations with a `cfg:` prefix.

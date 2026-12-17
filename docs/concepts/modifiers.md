@@ -207,10 +207,10 @@ CPU to build for.
 
 ```sh
 $ buck2 ctargets //app:server -m release
-root//app:server (cfg:<empty>#952593b9488909b5)
+root//app:server (cfg:linux-x86_64#952593b9488909b5)
 
-$ buck2 audit configurations 'cfg:<empty>#952593b9488909b5'
-cfg:<empty>#952593b9488909b5:
+$ buck2 audit configurations 'cfg:linux-x86_64#952593b9488909b5'
+cfg:linux-x86_64#952593b9488909b5:
   prelude//cpu/constraints:cpu[x86_64]       (prelude//cpu/constraints:cpu)
   prelude//os/constraints:os[linux]          (prelude//os/constraints:os)
   root//config:build_mode[release]           (root//config:build_mode)
