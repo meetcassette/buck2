@@ -5292,6 +5292,8 @@ fn command_profile_includes_buck_spans_and_lanes() {
         .find(|event| event["name"] == "write:main //pkg:main")
         .expect("action profile event");
     assert_eq!(action_profile_event["args"]["strategy"], "remote");
+    assert_eq!(action_profile_event["args"]["target"], "//pkg:main");
+    assert_eq!(action_profile_event["args"]["configuration"], "cfg");
     assert_eq!(
         action_profile_event["args"]["action_digest"],
         "action-digest"

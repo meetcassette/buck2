@@ -6108,11 +6108,14 @@ fn add_action_identity_args(
     name: Option<&buck2_data::ActionName>,
     kind: i32,
 ) {
-    if let Some(label) = key
-        .and_then(action_owner)
-        .and_then(label_for_configured_target)
-    {
+    let owner = key.and_then(action_owner);
+    if let Some(label) = owner.and_then(label_for_configured_target) {
         json_arg_non_empty(args, "target", &label);
+    }
+    // The configuration's full name, e.g. `cfg:linux-arm64#<hash>`, which tells apart the actions
+    // one target runs once per configuration.
+    if let Some(configuration) = owner.and_then(|owner| owner.configuration.as_ref()) {
+        json_arg_non_empty(args, "configuration", &configuration.full_name);
     }
     if let Some(key) = key {
         json_arg_non_empty(args, "action_key", &key.key);
