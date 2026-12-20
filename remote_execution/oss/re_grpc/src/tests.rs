@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use buck2_re_configuration::Buck2OssReConfiguration;
+use buck2_re_configuration::HttpHeader;
 use futures::TryStreamExt;
 use prost::Message;
 use re_grpc_proto::build::bazel::remote::execution::v2::BatchReadBlobsRequest;
@@ -33,6 +34,8 @@ use crate::digest::DigestFunction;
 use crate::digest::DigestFunctions;
 use crate::digest::TDigest;
 use crate::digest::UnsupportedDigestFunction;
+use crate::error::REClientError;
+use crate::error::TCode;
 use crate::metadata::RemoteExecutionMetadata;
 use crate::request::ActionResultRequest;
 use crate::request::DownloadRequest;
@@ -601,5 +604,41 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
         count::<BatchUpdateBlobsRequest>(&cache, "BatchUpdateBlobs"),
         1
     );
+    Ok(())
+}
+
+/// A server that refuses the client's credentials when asked for its capabilities fails the
+/// connection with an RE error of its code, under a message that says where the credentials come
+/// from.
+#[tokio::test]
+async fn test_refused_credentials() -> anyhow::Result<()> {
+    for (code, tcode) in [
+        (tonic::Code::Unauthenticated, TCode::UNAUTHENTICATED),
+        (tonic::Code::PermissionDenied, TCode::PERMISSION_DENIED),
+    ] {
+        let server = FakeServer::new(&[DigestFunction::Sha256])
+            .refusing_capabilities(code, "the key is not known");
+        let address = server.serve().await;
+        let mut opts = options(&address, &address, &address);
+        opts.http_headers = vec![HttpHeader {
+            key: "x-api-key".to_owned(),
+            value: "sekrit".to_owned(),
+        }];
+        let functions = DigestFunctions::new([DigestFunction::Sha256]);
+        let error = REClientBuilder::build_and_connect(&opts, functions)
+            .await
+            .err()
+            .expect("Should be refused");
+        let re_error = error
+            .downcast_ref::<REClientError>()
+            .expect("Should be an RE error");
+        assert_eq!(re_error.code, tcode);
+        assert_eq!(re_error.message, "the key is not known");
+        let message = error.to_string();
+        for part in ["`x-api-key`", "`[buck2_re_client] http_headers`", &address] {
+            assert!(message.contains(part), "{part} in {message}");
+        }
+        assert!(!format!("{error:#}").contains("sekrit"), "{error:#}");
+    }
     Ok(())
 }

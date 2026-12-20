@@ -296,6 +296,18 @@ fn lap_time(since: &mut Instant) -> Micros {
     Micros::from(elapsed)
 }
 
+/// Whether `new_retry` tries again to connect after `error`. A non-RE error is unlikely to be
+/// flaky, and credentials the server refused are sent unchanged by the next attempt.
+fn connection_is_retried(error: &buck2_error::Error) -> bool {
+    match error.find_typed_context::<RemoteExecutionError>() {
+        Some(re_error) => !matches!(
+            re_error.code,
+            TCode::UNAUTHENTICATED | TCode::PERMISSION_DENIED
+        ),
+        None => false,
+    }
+}
+
 impl RemoteExecutionClient {
     pub async fn new(re_config: &RemoteExecutionConfig) -> buck2_error::Result<Self> {
         if buck2_env!("BUCK2_TEST_FAIL_CONNECT", bool, applicability = testing)? {
@@ -360,9 +372,7 @@ impl RemoteExecutionClient {
             match Self::new(re_config).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
-                    if e.find_typed_context::<RemoteExecutionError>().is_none() {
-                        // If we cannot connect to RE due to some non-RE error, we should not retry
-                        // And should just return the error immediately as it's unlikely to be flakey
+                    if !connection_is_retried(&e) {
                         return Err(e);
                     }
 
@@ -2511,6 +2521,30 @@ mod tests {
             assert!(message.contains(part), "{part} in {message}");
         }
         Ok(())
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[test]
+    fn test_refused_credentials_are_not_retried() {
+        let connect_error = |code| {
+            let error = remote_execution::REClientError {
+                message: "the key is not known".to_owned(),
+                code,
+                group: remote_execution::TCodeReasonGroup::UNKNOWN,
+            };
+            let error = with_error_handler::<()>("connect", "", Err(error.into()))
+                .err()
+                .expect("an error");
+            let re_error = error
+                .find_typed_context::<RemoteExecutionError>()
+                .expect("an RE error");
+            assert_eq!(re_error.code, code);
+            error
+        };
+        for code in [TCode::UNAUTHENTICATED, TCode::PERMISSION_DENIED] {
+            assert!(!connection_is_retried(&connect_error(code)), "{code:?}");
+        }
+        assert!(connection_is_retried(&connect_error(TCode::UNAVAILABLE)));
     }
 
     #[test]

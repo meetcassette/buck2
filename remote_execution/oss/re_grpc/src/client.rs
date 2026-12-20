@@ -421,12 +421,30 @@ impl ServerOfCapabilities<'_> {
             client = client.max_decoding_message_size(max_decoding_message_size);
         }
 
-        let response = client
-            .get_capabilities(self.names.get_capabilities())
-            .await
-            .context("Failed to query capabilities of remote")
-            .map_err(normalize_re_error)?;
-        Ok(response.into_inner())
+        let status = match client.get_capabilities(self.names.get_capabilities()).await {
+            Ok(response) => return Ok(response.into_inner()),
+            Err(status) => status,
+        };
+        let refused = match status.code() {
+            tonic::Code::Unauthenticated => Some("UNAUTHENTICATED"),
+            tonic::Code::PermissionDenied => Some("PERMISSION_DENIED"),
+            _ => None,
+        };
+        let error = normalize_re_error(
+            anyhow::Error::new(status).context("Failed to query capabilities of remote"),
+        );
+        match refused {
+            // An RE error still, with the server's code, so that it is logged as one.
+            Some(code) => Err(error.context(format!(
+                "The remote execution server at `{address}` refused the client's credentials \
+                 ({code}). They are the headers of `[buck2_re_client] http_headers` ({}), with \
+                 each `$VARIABLE` in them read from the environment that the buck2 daemon started \
+                 in. Fix them, then run `buck2 kill` so that the next command starts a daemon \
+                 that has them",
+                self.interceptor.names(),
+            ))),
+            None => Err(error),
+        }
     }
 
     /// What the servers of the build say of the digest functions that they have: the engine,
@@ -556,6 +574,19 @@ impl InjectHeadersInterceptor {
         Ok(Self {
             headers: Arc::new(headers),
         })
+    }
+
+    /// The names of the headers, for messages: their values may be secrets.
+    fn names(&self) -> String {
+        if self.headers.is_empty() {
+            return "none are set".to_owned();
+        }
+        let names: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(k, _)| format!("`{}`", k.as_str()))
+            .collect();
+        names.join(", ")
     }
 }
 

@@ -121,6 +121,7 @@ pub(crate) struct FakeServer {
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
     keeps_its_capabilities_to_itself: bool,
+    refuses_capabilities: Option<(Code, &'static str)>,
 }
 
 impl FakeServer {
@@ -157,6 +158,7 @@ impl FakeServer {
             functions: functions.to_vec(),
             capabilities,
             keeps_its_capabilities_to_itself: false,
+            refuses_capabilities: None,
         }
     }
 
@@ -181,6 +183,13 @@ impl FakeServer {
     /// The server as one that never answers when asked for its capabilities.
     pub(crate) fn keeping_its_capabilities_to_itself(mut self) -> Self {
         self.keeps_its_capabilities_to_itself = true;
+        self
+    }
+
+    /// The server as one that fails every request for its capabilities with `code` and
+    /// `message`.
+    pub(crate) fn refusing_capabilities(mut self, code: Code, message: &'static str) -> Self {
+        self.refuses_capabilities = Some((code, message));
         self
     }
 
@@ -365,6 +374,9 @@ impl Capabilities for FakeServer {
         self.unary("GetCapabilities", request);
         if self.keeps_its_capabilities_to_itself {
             return future::pending().await;
+        }
+        if let Some((code, message)) = self.refuses_capabilities {
+            return Err(tonic::Status::new(code, message));
         }
         Ok(Response::new(self.capabilities.clone()))
     }
